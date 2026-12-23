@@ -1,16 +1,16 @@
 /**
  * Shared pieces of the control centre.
  *
- * Small formatting helpers, a section header that states what a screen is for,
- * and a data-loading hook that gives every panel the same loading, error and
- * refresh behaviour. Kept in one module because each is a few lines and they
- * are used by nearly every section.
+ * Small formatting helpers, the words used for candidate states and results
+ * rules, and a data-loading hook that gives every panel the same loading, error
+ * and refresh behaviour.
  */
 
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import type { Permission } from '../../lib/rbac'
 import { roleHas, type AdminRole } from '../../lib/rbac'
-import { Alert, Eyebrow, Spinner } from '../../ui/primitives'
+import type { CandidateStatus, ElectionStatus, ElectionSummary, ResultsVisibility } from '../../lib/types'
+import { Badge, Button, Loading, Notice, Tip, type Option, type Tone } from '../../ui/kit'
 
 /* ------------------------------------------------------------ formatting --- */
 
@@ -28,15 +28,15 @@ export function formatBytes(bytes: number): string {
 }
 
 export function formatPercent(value: number, digits = 1): string {
-  if (!Number.isFinite(value)) return '—'
+  if (!Number.isFinite(value)) return '–'
   return `${value.toFixed(digits)}%`
 }
 
 /** Compact age, e.g. `4m ago`, `2h ago`, `3d ago`. */
 export function formatAge(instant: string | null, now = Date.now()): string {
-  if (!instant) return '—'
+  if (!instant) return '–'
   const at = Date.parse(instant)
-  if (!Number.isFinite(at)) return '—'
+  if (!Number.isFinite(at)) return '–'
   const seconds = Math.round((now - at) / 1000)
   if (seconds < 0) return 'in the future'
   if (seconds < 45) return `${seconds}s ago`
@@ -45,16 +45,24 @@ export function formatAge(instant: string | null, now = Date.now()): string {
   return `${Math.round(seconds / 86_400)}d ago`
 }
 
+const LOCAL_INSTANT = new Intl.DateTimeFormat('en-GB', {
+  day: 'numeric',
+  month: 'short',
+  year: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+})
+
 /** Local wall-clock rendering, for operators reading a log on their own machine. */
 export function formatInstant(instant: string | null): string {
-  if (!instant) return '—'
+  if (!instant) return '–'
   const at = Date.parse(instant)
-  if (!Number.isFinite(at)) return instant
-  return new Date(at).toISOString().replace('T', ' ').slice(0, 19)
+  return Number.isFinite(at) ? LOCAL_INSTANT.format(at) : instant
 }
 
 export function formatUptime(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds < 0) return '—'
+  if (!Number.isFinite(seconds) || seconds < 0) return '–'
   const days = Math.floor(seconds / 86_400)
   const hours = Math.floor((seconds % 86_400) / 3600)
   const minutes = Math.floor((seconds % 3600) / 60)
@@ -65,70 +73,64 @@ export function formatUptime(seconds: number): string {
 
 /** `12 chars` / `1.2 KB`, used to keep long identifiers from breaking a table. */
 export function truncate(value: string, length = 12): string {
-  if (!value) return '—'
+  if (!value) return '–'
   return value.length <= length ? value : `${value.slice(0, length)}…`
 }
 
-/* ---------------------------------------------------------------- layout --- */
-
-export function SectionHeader({
-  eyebrow,
-  title,
-  description,
-  actions,
-  meta,
-}: {
-  /** The small uppercase label naming the surface. Blue, as everywhere else. */
-  eyebrow?: string
-  title: string
-  description: string
-  actions?: ReactNode
-  meta?: ReactNode
-}) {
-  return (
-    <div className="control-head">
-      <div className="control-head-text">
-        {eyebrow && <Eyebrow tone="blue">{eyebrow}</Eyebrow>}
-        <h1>{title}</h1>
-        <p className="page-sub">{description}</p>
-        {meta && <div className="control-head-meta">{meta}</div>}
-      </div>
-      {actions && <div className="control-head-actions">{actions}</div>}
-    </div>
-  )
+/** People who voted, as a share of those who could. */
+export function turnoutOf(election: Pick<ElectionSummary, 'participant_count' | 'eligible_count'>): number {
+  return election.eligible_count > 0 ? (election.participant_count / election.eligible_count) * 100 : 0
 }
 
-export function ControlCard({
-  eyebrow,
-  title,
-  description,
-  actions,
-  children,
-  tone,
-  className = '',
-}: {
-  eyebrow?: string
-  title?: string
-  description?: string
-  actions?: ReactNode
-  children: ReactNode
-  tone?: 'default' | 'warn' | 'danger' | 'ok'
-  className?: string
-}) {
+const URGENCY: ElectionStatus[] = ['open', 'paused', 'closed', 'scheduled', 'draft', 'certified', 'archived']
+
+/** Elections someone may need to act on first, then by opening date. */
+export function byUrgency(a: ElectionSummary, b: ElectionSummary): number {
+  return URGENCY.indexOf(a.effective_status) - URGENCY.indexOf(b.effective_status) || a.starts_at.localeCompare(b.starts_at)
+}
+
+export const plural = (count: number, one: string, many = `${one}s`) =>
+  `${count.toLocaleString('en-US')} ${count === 1 ? one : many}`
+
+/* ----------------------------------------------------------------- words --- */
+
+/** When a tally may be seen. One wording, wherever the rule is shown or set. */
+export const VISIBILITY_OPTIONS: readonly Option<ResultsVisibility>[] = [
+  { value: 'live', label: 'While voting is open', detail: 'Everyone sees the running count.' },
+  { value: 'after_close', label: 'After voting closes', detail: 'The count appears once voting ends.' },
+  { value: 'after_certify', label: 'After certification', detail: 'The count appears once it is official.' },
+  { value: 'never', label: 'Admins only', detail: 'Voters never see the count.' },
+]
+export const VISIBILITY_LABELS = Object.fromEntries(
+  VISIBILITY_OPTIONS.map((option) => [option.value, option.label]),
+) as Record<ResultsVisibility, string>
+
+export const CANDIDATE_STATUS_LABELS: Record<CandidateStatus, string> = {
+  draft: 'Draft',
+  approved: 'Approved',
+  withdrawn: 'Withdrawn',
+  disqualified: 'Disqualified',
+}
+const CANDIDATE_HINTS: Record<CandidateStatus, string> = {
+  draft: 'Not on the ballot until approved.',
+  approved: 'On the ballot and able to receive votes.',
+  withdrawn: 'Withdrew. Votes already cast are not counted.',
+  disqualified: 'Removed from the count. The reason is in the audit log.',
+}
+const CANDIDATE_TONE: Record<CandidateStatus, Tone> = {
+  draft: 'neutral',
+  approved: 'open',
+  withdrawn: 'hold',
+  disqualified: 'stop',
+}
+
+export function CandidateBadge({ status }: { status: CandidateStatus }) {
   return (
-    <section className={`control-card${tone && tone !== 'default' ? ` control-card-${tone}` : ''} ${className}`}>
-      {(title || actions) && (
-        <header className="control-card-head">
-          <div>
-            {eyebrow && <Eyebrow>{eyebrow}</Eyebrow>}
-            {title && <h2 style={eyebrow ? { marginTop: 9 } : undefined}>{title}</h2>}
-            {description && <p>{description}</p>}
-          </div>
-          {actions && <div className="control-card-actions">{actions}</div>}
-        </header>
-      )}
-      {children}
-    </section>
+    <Tip label={CANDIDATE_HINTS[status]}>
+      <span>
+        <Badge tone={CANDIDATE_TONE[status]}>{CANDIDATE_STATUS_LABELS[status]}</Badge>
+      </span>
+    </Tip>
   )
 }
 
@@ -150,11 +152,22 @@ export function Can({ role, permission, children, fallback = null }: {
 
 export function Denied({ what }: { what: string }) {
   return (
-    <Alert tone="warn">
-      Your role does not grant access to {what}. The server enforces this independently of the interface, so the
-      request would be refused even if it were shown.
-    </Alert>
+    <Notice tone="soon" title={`Your role can’t open ${what}`}>
+      Ask a Super Admin if you need access. The server checks this on every request.
+    </Notice>
   )
+}
+
+/** The first load of a panel, and the failure of one, drawn the same way everywhere. */
+export function LoadState({ loaded, label }: { loaded: Loaded<unknown>; label: string }) {
+  if (loaded.error) {
+    return (
+      <Notice tone="stop" action={<Button size="sm" onClick={loaded.reload}>Try again</Button>}>
+        {loaded.error}
+      </Notice>
+    )
+  }
+  return loaded.data ? null : <Loading label={label} />
 }
 
 /* ------------------------------------------------------------ data loading --- */
@@ -202,8 +215,4 @@ export function useControlData<T>(load: () => Promise<{ ok: true; value: T } | {
   }, [runner, nonce])
 
   return { data, error, loading, reload: () => setNonce((value) => value + 1) }
-}
-
-export function LoadingPanel({ label }: { label: string }) {
-  return <Spinner label={label} />
 }

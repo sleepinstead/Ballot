@@ -20,7 +20,7 @@
 
 import { useMemo, useState, type ReactNode } from 'react'
 import { Icon } from '../../ui/Icon'
-import { EmptyState } from '../../ui/primitives'
+import { Button, Empty, IconButton, MarkBox, Select, TextButton } from '../../ui/kit'
 
 export type Column<T> = {
   key: string
@@ -65,13 +65,16 @@ export type DataTableProps<T> = {
   selected?: number[]
   onSelectedChange?: (ids: number[]) => void
   rowActions?: (row: T) => ReactNode
-  /** Highlights a row, e.g. the current selection in a picker. */
-  isHighlighted?: (row: T) => boolean
+  /** Names a row for its checkbox and its menu. */
+  rowLabel?: (row: T) => string
+  /**
+   * Makes the whole row a pointer target. The row must also hold a real link or
+   * button that does the same thing, because this is not reachable by keyboard.
+   */
   onRowClick?: (row: T) => void
-  /** Renders under the table, e.g. a bulk action bar. */
-  footer?: ReactNode
-  dense?: boolean
-  caption?: string
+  /** Bulk actions, shown in a bar while rows are selected. */
+  selectionActions?: ReactNode
+  caption: string
   /**
    * Present when the endpoint filters and pages itself. Local filtering and
    * paging are then skipped, and toolbar changes are reported upward instead.
@@ -85,6 +88,9 @@ export type DataTableProps<T> = {
     onQueryChange: (query: { search: string; filters: Record<string, string> }) => void
   }
 }
+
+/** The filter value that means no filter. */
+const ALL = 'all'
 
 export function DataTable<T>({
   columns,
@@ -101,10 +107,9 @@ export function DataTable<T>({
   selected = [],
   onSelectedChange,
   rowActions,
-  isHighlighted,
+  rowLabel,
   onRowClick,
-  footer,
-  dense = false,
+  selectionActions,
   caption,
   server,
 }: DataTableProps<T>) {
@@ -181,12 +186,20 @@ export function DataTable<T>({
   const allVisibleSelected = visible.length > 0 && visible.every((row) => selected.includes(Number(rowKey(row))))
   const searching = search.trim().length > 0 || Object.values(active).some(Boolean)
 
+  const labelOf = (row: T) => rowLabel?.(row) ?? String(rowKey(row))
+  const clear = () => {
+    setSearch('')
+    setActive({})
+    setPage(0)
+    if (server) reportQuery('', {})
+  }
+
   return (
     <div className="table-block">
       {(searchPlaceholder || filters.length > 0 || toolbar) && (
-        <div className="table-toolbar">
+        <div className="table-tools">
           {searchPlaceholder && (
-            <div className="table-search">
+            <div className="search">
               <Icon name="search" />
               <input
                 type="search"
@@ -202,71 +215,51 @@ export function DataTable<T>({
             </div>
           )}
           {filters.map((filter) => (
-            <label key={filter.key} className="table-filter">
-              <span className="sr-only">{filter.label}</span>
-              <select
-                aria-label={filter.label}
-                value={active[filter.key] ?? ''}
-                onChange={(event) => {
-                  const next = { ...active, [filter.key]: event.target.value }
-                  setActive(next)
-                  if (server) reportQuery(search, next)
-                  else setPage(0)
-                }}
-              >
-                <option value="">{filter.label}: all</option>
-                {filter.options.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <Select
+              key={filter.key}
+              label={filter.label}
+              className="table-filter"
+              value={active[filter.key] || ALL}
+              options={[{ value: ALL, label: `${filter.label}: all` }, ...filter.options]}
+              onChange={(value) => {
+                const next = { ...active, [filter.key]: value === ALL ? '' : value }
+                setActive(next)
+                if (server) reportQuery(search, next)
+                else setPage(0)
+              }}
+            />
           ))}
-          {toolbar && <div className="table-toolbar-actions">{toolbar}</div>}
+          <p className="table-count" role="status">
+            {searching ? `${total.toLocaleString('en-US')} found ` : ''}
+            {searching && <TextButton onClick={clear}>Clear</TextButton>}
+          </p>
+          {toolbar && <div className="table-tools-end">{toolbar}</div>}
         </div>
       )}
 
-      {(searching || server) && (
-        <p className="table-count">
-          {searching || server ? `${total} matching row${total === 1 ? '' : 's'}` : null}
-          {searching && (
-            <button
-              type="button"
-              className="link-button inline"
-              onClick={() => {
-                setSearch('')
-                setActive({})
-                if (server) reportQuery('', {})
-              }}
-            >
-              Clear filters
-            </button>
-          )}
-        </p>
-      )}
-
       {filtered.length === 0 ? (
-        <EmptyState
-          title={rows.length === 0 ? emptyTitle : 'No rows match those filters'}
-          icon={rows.length === 0 ? 'search' : 'search'}
-          compact
-        >
-          {rows.length === 0 ? emptyBody : <p>Adjust the search or clear the filters to see the full set again.</p>}
-        </EmptyState>
+        rows.length === 0 && !searching ? (
+          <Empty title={emptyTitle} compact>
+            {emptyBody}
+          </Empty>
+        ) : (
+          <Empty title="No matches" compact action={<Button onClick={clear}>Clear search and filters</Button>}>
+            <p>Nothing here fits that search.</p>
+          </Empty>
+        )
       ) : (
         <div className="table-scroll">
-          <table className={`data-table${dense ? ' data-table-dense' : ''}`}>
-            {caption && <caption className="sr-only">{caption}</caption>}
+          <table className="table">
+            <caption className="sr-only">{caption}</caption>
             <thead>
               <tr>
                 {selectable && (
                   <th className="col-check">
-                    <input
-                      type="checkbox"
+                    <MarkBox
                       checked={allVisibleSelected}
-                      aria-label="Select all rows on this page"
-                      onChange={() => {
+                      indeterminate={!allVisibleSelected && visible.some((row) => selected.includes(Number(rowKey(row))))}
+                      aria-label="Select every row on this page"
+                      onCheckedChange={() => {
                         const ids = visible.map((row) => Number(rowKey(row)))
                         onSelectedChange?.(
                           allVisibleSelected
@@ -280,73 +273,63 @@ export function DataTable<T>({
                 {columns.map((column) => (
                   <th
                     key={column.key}
-                    className={[column.align === 'right' ? 'col-num' : '', column.secondary ? 'col-secondary' : '']
-                      .filter(Boolean)
-                      .join(' ')}
+                    data-align={column.align}
+                    data-secondary={column.secondary || undefined}
                     style={column.width ? { width: column.width } : undefined}
                     aria-sort={sort?.key === column.key ? (sort.direction === 'asc' ? 'ascending' : 'descending') : undefined}
                   >
-                    {column.sortable === false ? (
+                    {column.sortable === false || server ? (
                       column.header
                     ) : (
-                      <button
-                        type="button"
-                        className="table-sort"
-                        onClick={() => toggleSort(column.key)}
-                        title={`Sort by ${typeof column.header === 'string' ? column.header : column.key}`}
-                      >
+                      <button type="button" className="table-sort" onClick={() => toggleSort(column.key)}>
                         {column.header}
-                        <span className="table-sort-mark" aria-hidden="true">
-                          {sort?.key === column.key ? (
-                            <Icon name={sort.direction === 'asc' ? 'chevron-down' : 'chevron-down'} />
-                          ) : null}
-                        </span>
+                        <Icon name={sort?.key === column.key ? (sort.direction === 'asc' ? 'sort-asc' : 'sort-desc') : 'chevrons'} size={14} />
                       </button>
                     )}
                   </th>
                 ))}
-                {rowActions && <th className="col-actions">Actions</th>}
+                {rowActions && (
+                  <th className="col-actions">
+                    <span className="sr-only">Actions</span>
+                  </th>
+                )}
               </tr>
             </thead>
             <tbody>
               {visible.map((row) => {
                 const id = Number(rowKey(row))
+                const isSelected = selectable && selected.includes(id)
                 return (
                   <tr
                     key={String(rowKey(row))}
-                    className={[
-                      isHighlighted?.(row) ? 'row-highlight' : '',
-                      onRowClick ? 'row-clickable' : '',
-                    ]
-                      .filter(Boolean)
-                      .join(' ')}
-                    onClick={onRowClick ? () => onRowClick(row) : undefined}
+                    data-selected={isSelected || undefined}
+                    data-clickable={onRowClick ? true : undefined}
+                    onClick={
+                      onRowClick
+                        ? (event) => {
+                            // A press on a control inside the row belongs to that control.
+                            if ((event.target as HTMLElement).closest('a, button, label, [role="menu"]')) return
+                            onRowClick(row)
+                          }
+                        : undefined
+                    }
                   >
                     {selectable && (
-                      <td className="col-check" onClick={(event) => event.stopPropagation()}>
-                        <input
-                          type="checkbox"
-                          checked={selected.includes(id)}
-                          aria-label={`Select row ${rowKey(row)}`}
-                          onChange={() => toggleRow(id)}
-                        />
+                      <td className="col-check">
+                        <MarkBox checked={isSelected} aria-label={`Select ${labelOf(row)}`} onCheckedChange={() => toggleRow(id)} />
                       </td>
                     )}
                     {columns.map((column) => (
                       <td
                         key={column.key}
-                        className={[column.align === 'right' ? 'col-num' : '', column.secondary ? 'col-secondary' : '']
-                          .filter(Boolean)
-                          .join(' ')}
+                        data-align={column.align}
+                        data-secondary={column.secondary || undefined}
+                        data-label={typeof column.header === 'string' ? column.header : undefined}
                       >
-                        {column.render ? column.render(row) : String(valueOf(row, column) || '—')}
+                        {column.render ? column.render(row) : String(valueOf(row, column)) || '–'}
                       </td>
                     ))}
-                    {rowActions && (
-                      <td className="col-actions" onClick={(event) => event.stopPropagation()}>
-                        <div className="row-actions">{rowActions(row)}</div>
-                      </td>
-                    )}
+                    {rowActions && <td className="col-actions">{rowActions(row)}</td>}
                   </tr>
                 )
               })}
@@ -355,38 +338,30 @@ export function DataTable<T>({
         </div>
       )}
 
-      {footer}
       {pageCount > 1 && (
-        <div className="table-pager">
-          <span className="table-pager-count">
-            {total === 0 ? 0 : currentPage * size + 1}–{Math.min(total, (currentPage + 1) * size)} of {total}
+        <nav className="table-pager" aria-label={`Pages of ${caption}`}>
+          <span className="num">
+            {(currentPage * size + 1).toLocaleString('en-US')} to {Math.min(total, (currentPage + 1) * size).toLocaleString('en-US')} of{' '}
+            {total.toLocaleString('en-US')}
           </span>
-          <div className="table-pager-buttons">
-            <button type="button" className="btn-outline" disabled={currentPage === 0} onClick={() => changePage(0)}>
-              First
-            </button>
-            <button type="button" className="btn-outline" disabled={currentPage === 0} onClick={() => changePage(currentPage - 1)}>
-              Previous
-            </button>
-            <span className="table-pager-position">
+          <span className="table-pager-steps">
+            <IconButton icon="chevron-left" label="Previous page" variant="secondary" side="top" disabled={currentPage === 0} onClick={() => changePage(currentPage - 1)} />
+            <span className="num">
               Page {currentPage + 1} of {pageCount}
             </span>
-            <button
-              type="button"
-              className="btn-outline"
-              disabled={currentPage >= pageCount - 1}
-              onClick={() => changePage(currentPage + 1)}
-            >
-              Next
-            </button>
-            <button
-              type="button"
-              className="btn-outline"
-              disabled={currentPage >= pageCount - 1}
-              onClick={() => changePage(pageCount - 1)}
-            >
-              Last
-            </button>
+            <IconButton icon="chevron-right" label="Next page" variant="secondary" side="top" disabled={currentPage >= pageCount - 1} onClick={() => changePage(currentPage + 1)} />
+          </span>
+        </nav>
+      )}
+
+      {selectable && selected.length > 0 && (
+        <div className="selection-bar" role="region" aria-label="Selected rows">
+          <strong className="num">{selected.length.toLocaleString('en-US')} selected</strong>
+          <div className="selection-bar-actions">
+            {selectionActions}
+            <Button variant="quiet" onClick={() => onSelectedChange?.([])}>
+              Clear
+            </Button>
           </div>
         </div>
       )}

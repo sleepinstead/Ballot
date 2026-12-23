@@ -20,7 +20,7 @@
  */
 
 import { describe, it, expect } from 'vitest'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 
 /*
@@ -32,7 +32,16 @@ import { join } from 'node:path'
  * `process.cwd()` is where vitest is invoked from, which is the one path this
  * project controls.
  */
-const STYLESHEET = join(process.cwd(), 'src', 'index.css')
+const SRC = join(process.cwd(), 'src')
+
+/** `index.css` with the files it imports, read as the one stylesheet they become. */
+const STYLES = [
+  ...readdirSync(join(SRC, 'styles')).filter((name) => name.endsWith('.css')).sort().map((name) => join(SRC, 'styles', name)),
+  join(SRC, 'index.css'),
+]
+  .map((path) => readFileSync(path, 'utf8'))
+  .join('\n')
+  .replace(/^@import .*$/gm, '')
 
 type Rule = { selector: string; body: string; reduced: boolean }
 
@@ -89,7 +98,7 @@ function parse(css: string, reduced = false): Rule[] {
 
 const classesOf = (selector: string) => [...selector.matchAll(/\.([A-Za-z_][\w-]*)/g)].map((m) => m[1])
 
-const rules = parse(readFileSync(STYLESHEET, 'utf8'))
+const rules = parse(STYLES)
 const animatedOutside = rules.filter(
   (r) => !r.reduced && /(?:^|[;{\s])animation(?:-name)?\s*:/.test(r.body),
 )
@@ -130,7 +139,7 @@ describe('reduced motion', () => {
   it('covers every animated class with one block', () => {
     // One block, not a list of scattered overrides. Two blocks is how the two get
     // tangled and one of them gets deleted.
-    const blocks = readFileSync(STYLESHEET, 'utf8').match(/prefers-reduced-motion/g) ?? []
+    const blocks = STYLES.match(/prefers-reduced-motion/g) ?? []
     expect(blocks).toHaveLength(1)
   })
 })
@@ -173,7 +182,7 @@ function keyframes(css: string): Array<{ name: string; body: string }> {
   return out
 }
 
-const sheet = readFileSync(STYLESHEET, 'utf8')
+const sheet = STYLES
 
 /** The names of keyframes that move something, via `transform`. */
 const moving = keyframes(sheet)
@@ -210,7 +219,7 @@ const retainedTransforms = parse(sheet).filter(
  */
 
 const ROOT_PROPERTIES = new Map<string, string>()
-for (const m of readFileSync(STYLESHEET, 'utf8').matchAll(/(--[\w-]+)\s*:\s*([^;{}]+);/g)) {
+for (const m of STYLES.matchAll(/(--[\w-]+)\s*:\s*([^;{}]+);/g)) {
   if (!ROOT_PROPERTIES.has(m[1])) ROOT_PROPERTIES.set(m[1], m[2].trim())
 }
 

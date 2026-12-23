@@ -1,0 +1,73 @@
+html {
+  background: var(--ground);
+  -webkit-text-size-adjust: 100%;
+  scrollbar-gutter: stable;
+}
+body {
+  font-family: var(--font);
+  font-size: var(--t-base);
+  line-height: 1.5;
+  color: var(--ink);
+  background: var(--ground);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+/* Base UI portals sit above the page without a z-index war. */
+#root { isolation: isolate; min-height: 100dvh; }
+
+h1, h2, h3, h4 {
+  font-stretch: var(--wide);
+  font-weight: 600;
+  letter-spacing: -0.018em;
+  line-height: 1.15;
+  text-wrap: balance;
+}
+p { text-wrap: pretty; }
+a { color: inherit; }
+strong { font-weight: 650; }
+:focus-visible { outline: 2px solid var(--mark); outline-offset: 2px; }
+::selection { background: var(--mark); color: var(--mark-ink); }
+code {
+  font-family: inherit;
+  font-size: 0.94em;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  padding: 1px 5px;
+  border-radius: var(--r-1);
+  background: var(--wash);
+  overflow-wrap: anywhere;
+}
+svg { flex: none; }
+.num { font-variant-numeric: tabular-nums; }
+.muted { color: var(--muted); }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+.skip-link {
+  position: fixed;
+  top: 10px;
+  left: 10px;
+  z-index: 60;
+  padding: 10px 16px;
+  background: var(--ink);
+  color: var(--ground);
+  font-weight: 600;
+  border-radius: var(--r-2);
+  translate: 0 -80px;
+  transition: translate var(--ease);
+}
+.skip-link:focus { translate: 0 0; }
+
+/* Base UI's own inline <style> tags are switched off for the content security
+   policy, so the three rules they carried live here. */
+.base-ui-disable-scrollbar { scrollbar-width: none; }
+.base-ui-disable-scrollbar::-webkit-scrollbar { display: none; }

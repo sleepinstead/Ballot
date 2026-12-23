@@ -11,14 +11,18 @@
  * request cannot bypass the checks.
  */
 
-import { useState } from 'react'
-import { electionApi, type RollVoterInput } from '../../../lib/api'
-import type { ElectionSummary } from '../../../lib/types'
-import { Alert, Field, Modal } from '../../../ui/primitives'
-import { useElevation } from '../elevation'
+import { useMemo, useState } from 'react'
+import { electionApi, type RollVoterInput } from '../../lib/api'
+import type { ElectionSummary } from '../../lib/types'
+import { Button, Dialog, DialogClose, Field, Notice, TextArea } from '../../ui/kit'
+import { useElevation } from '../control/elevation'
+import { plural } from '../control/shared'
 
-const TEMPLATE = `voter_id, full_name, phone, email, external_ref
-STU-2026-0100, Sample Student, 9876500000, sample.student@example.com, Computer Science`
+const EXAMPLE = `voter_id, full_name, phone, email, external_ref
+STU-2026-0100, Priya Nair, 9876500000, priya@example.com, Computer Science`
+
+/** The server refuses a larger batch, so the limit is caught before sending. */
+const MAX_ROWS = 500
 
 type ParseResult = { voters: RollVoterInput[]; problems: string[] }
 
@@ -72,6 +76,9 @@ function parseCsv(text: string): ParseResult {
     })
   })
 
+  if (voters.length > MAX_ROWS) {
+    problems.push(`${voters.length} rows is over the limit of ${MAX_ROWS}. Import the list in parts.`)
+  }
   return { voters, problems }
 }
 
@@ -89,7 +96,7 @@ export function RollImport({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const parsed = text.trim() ? parseCsv(text) : { voters: [], problems: [] }
+  const parsed = useMemo<ParseResult>(() => (text.trim() ? parseCsv(text) : { voters: [], problems: [] }), [text])
   const ready = parsed.voters.length > 0 && parsed.problems.length === 0
 
   const submit = async () => {
@@ -109,74 +116,44 @@ export function RollImport({
   }
 
   return (
-    <Modal
-      title="Bulk import voters"
+    <Dialog
+      size="lg"
+      title="Import voters"
+      description={election.title}
       onClose={onCancel}
-      wide
       footer={
         <>
-          <button type="button" className="btn-cancel" onClick={onCancel}>
-            Cancel
-          </button>
-          <button type="button" className="btn-confirm" disabled={!ready || busy} onClick={() => void submit()}>
-            {busy ? 'Importing…' : `Import ${parsed.voters.length || ''} voter${parsed.voters.length === 1 ? '' : 's'}`.trim()}
-          </button>
+          <DialogClose>Cancel</DialogClose>
+          <Button variant="primary" disabled={!ready} loading={busy} onClick={() => void submit()}>
+            {busy ? 'Importing…' : ready ? `Import ${plural(parsed.voters.length, 'voter')}` : 'Import voters'}
+          </Button>
         </>
       }
     >
-      <p className="modal-desc">
-        One voter per line, comma separated. A header row is optional. The list is parsed here to show problems at the
-        line they occur, and validated again on the server before anything is written.
-      </p>
-      <pre className="code-block">{TEMPLATE}</pre>
-
+      <p>Paste one voter per line, with commas between the columns. The header row is optional.</p>
+      <pre className="example">{EXAMPLE}</pre>
       <Field
-        label="CSV"
-        htmlFor="roll-csv"
-        hint={`Voters without a ${election.eligibility.identifierLabel || 'voter ID'} or name are skipped. Up to 500 rows per import.`}
+        label="Voter list"
+        hint={`Up to ${MAX_ROWS} rows at a time. Anyone already on the list is skipped, not overwritten.`}
       >
-        <textarea
-          id="roll-csv"
-          rows={10}
-          className="data"
-          value={text}
-          spellCheck={false}
-          onChange={(event) => setText(event.target.value)}
-        />
+        <TextArea rows={9} value={text} spellCheck={false} onChange={(event) => setText(event.target.value)} />
       </Field>
 
-      {election.rules.requireOtp && (
-        <Alert tone="warn">
-          This election requires a one-time code, so each voter needs a phone number and an email address on file. A
-          voter missing a required channel will be unable to receive a code and so cannot verify. The codes themselves
-          are generated per attempt by the server and are never stored.
-        </Alert>
-      )}
-
       {parsed.problems.length > 0 && (
-        <Alert tone="error">
-          <p>
-            <strong>
-              {parsed.problems.length} problem{parsed.problems.length === 1 ? '' : 's'} found
-            </strong>
-          </p>
-          <ul>
+        <Notice tone="stop" title={`${plural(parsed.problems.length, 'problem')} to fix`}>
+          <ul className="bullets">
             {parsed.problems.slice(0, 8).map((problem) => (
               <li key={problem}>{problem}</li>
             ))}
-            {parsed.problems.length > 8 && <li>&hellip;and {parsed.problems.length - 8} more.</li>}
+            {parsed.problems.length > 8 && <li>And {parsed.problems.length - 8} more.</li>}
           </ul>
-        </Alert>
+        </Notice>
       )}
-
-      {error && <Alert tone="error">{error}</Alert>}
-
-      {ready && (
-        <Alert tone="success">
-          {parsed.voters.length} voter{parsed.voters.length === 1 ? '' : 's'} ready to import into{' '}
-          <strong>{election.title}</strong>. Existing identifiers are skipped rather than overwritten.
-        </Alert>
+      {error && <Notice tone="stop">{error}</Notice>}
+      {ready && <Notice tone="open">{plural(parsed.voters.length, 'voter')} ready to import.</Notice>}
+      {election.rules.requireOtp && (
+        <Notice>This election sends one-time codes. A voter with no phone or email on the list can&rsquo;t receive one, so they won&rsquo;t be able to vote.</Notice>
       )}
-    </Modal>
+    </Dialog>
   )
 }

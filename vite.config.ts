@@ -56,6 +56,7 @@ export default defineConfig({
       output: {
         manualChunks(id: string) {
           if (id.includes('node_modules/recharts') || id.includes('node_modules/d3-')) return 'charts'
+          if (id.includes('node_modules/@base-ui') || id.includes('node_modules/@floating-ui') || id.includes('node_modules/motion') || id.includes('node_modules/framer-motion')) return 'interface'
           if (id.includes('node_modules/react') || id.includes('node_modules/react-dom') || id.includes('node_modules/scheduler')) return 'vendor'
           return undefined
         },

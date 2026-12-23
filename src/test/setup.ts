@@ -33,3 +33,12 @@ beforeAll(() => {
 afterAll(() => {
   globalThis.fetch = originalFetch
 })
+
+// jsdom has no PointerEvent. Base UI's checkbox dispatches one to its hidden input,
+// as a browser would, so the environment gets the closest thing it does have.
+if (typeof window !== 'undefined' && !window.PointerEvent) {
+  window.PointerEvent = class PointerEvent extends MouseEvent {} as unknown as typeof window.PointerEvent
+}
+
+// jsdom declares scrollTo but only logs an error when it is called.
+if (typeof window !== 'undefined') window.scrollTo = () => {}

@@ -1,525 +1,258 @@
 /**
- * Operations dashboard.
+ * The console's first screen.
  *
- * The first screen an administrator sees, so it answers the questions a returning
- * operator actually has, in priority order: is anything wrong, what is running
- * right now, how many people have voted, and what has been happening.
- *
- * Every number here comes from one authorised `control.dashboard` read, so the
- * screen cannot show a mixture of states from different moments. Where a figure
- * is withheld — a result that is not yet publishable, for instance — it says so
- * rather than showing a number that would mislead.
- *
- * Composition, top to bottom: a dated greeting, four figures, the elections in
- * play as cards, then a two-column base of the audit stream and a single dark
- * card of things that need doing. The dark card is the only dark surface inside
- * the working area, which is what makes it read as an interruption rather than
- * another panel.
+ * It answers three things in order: what is being voted on now, what needs
+ * someone to act, and what comes next. Everything comes from one read, so the
+ * figures always describe the same moment.
  */
 
-import { useEffect } from 'react'
+import { useEffect, type ReactNode } from 'react'
 import { controlApi } from '../../../lib/api'
-import { ELECTION_TYPE_LABELS, type ElectionType } from '../../../lib/types'
+import type { DashboardData, DashboardElectionRow } from '../../../lib/adminTypes'
 import { formatInZoneShort } from '../../../lib/time'
-import { Eyebrow, StatusBadge } from '../../../ui/primitives'
-import { Icon, type IconName } from '../../../ui/Icon'
-import { ControlCard, SectionHeader, formatAge, formatBytes, formatPercent, formatUptime, useControlData } from '../shared'
+import {
+  Countdown, Empty, Figure, LinkButton, Notice, PageHead, PaperChip, Sheet, Slips, Stat, Stats, paperFor, useClock,
+} from '../../../ui/kit'
+import { Icon } from '../../../ui/Icon'
 import type { AlertCounts } from '../../AdminApp'
-import type { DashboardData } from '../../../lib/adminTypes'
+import { adminHref } from '../../route'
+import { actorName } from '../audit'
+import { LoadState, formatAge, formatPercent, formatUptime, plural, useControlData } from '../shared'
 
-export function DashboardPanel({ onNavigate, canAccess, serverOffsetMs, onOpenWorkspace, onAlertCounts }: {
-  onNavigate: (section: string, electionId?: string) => void
+const percent = (value: number) => formatPercent(value)
+
+export function DashboardPanel({ canAccess, canCreate, serverOffsetMs, onAlertCounts }: {
   /** Whether the signed-in role may open a section, so no dead links are offered. */
   canAccess: (section: string) => boolean
+  canCreate: boolean
   serverOffsetMs: number
-  /** Opens an election's workspace directly, which is what an election card means. */
-  onOpenWorkspace: (electionId: string) => void
-  onAlertCounts?: (counts: AlertCounts) => void
+  onAlertCounts: (counts: AlertCounts) => void
 }) {
-  const { data, error, loading, reload } = useControlData<DashboardData>(() => controlApi.dashboard())
+  const loaded = useControlData<DashboardData>(() => controlApi.dashboard())
+  const { data } = loaded
+  const now = useClock(serverOffsetMs, 30_000)
 
-  // Lift the alert count into the rail.
-  //
-  // Reported from an effect, above the loading and error returns, and computed
-  // from whatever the last read produced. Calling the parent's setter during
-  // render would be a setState-in-render loop; doing it after an early return
-  // would be a change in hook order. Both are avoided by doing it here, once,
-  // unconditionally.
-  const openAlerts = data
-    ? data.security.unacknowledged_critical + data.security.unacknowledged_warning
-    : 0
+  const alerts = data ? data.security.unacknowledged_critical + data.security.unacknowledged_warning : 0
   useEffect(() => {
-    onAlertCounts?.({ security: openAlerts })
-  }, [onAlertCounts, openAlerts])
+    if (data) onAlertCounts({ security: alerts })
+  }, [data, alerts, onAlertCounts])
 
-  if (loading && !data) return <div className="control-body"><p className="control-loading">Loading the operations dashboard…</p></div>
-  if (error && !data) return <div className="control-body"><div className="alert alert-error" role="alert">{error}</div></div>
-  if (!data) return null
+  if (!data) return <LoadState loaded={loaded} label="Loading…" />
 
-  const { totals, health, security, backup, approvals } = data
-  const running = data.elections.filter((row) => row.effective_status === 'open')
-  const live = data.elections.filter((row) => row.effective_status !== 'archived')
-
-  // One funnel across everything currently in play, which is the number an
-  // election officer is actually judged on during a poll.
-  const funnel = live.reduce(
-    (sum, row) => ({
-      registered: sum.registered + row.funnel.registered,
-      eligible: sum.eligible + row.funnel.eligible,
-      verified: sum.verified + row.funnel.verified,
-      voted: sum.voted + row.funnel.voted,
-    }),
-    { registered: 0, eligible: 0, verified: 0, voted: 0 },
-  )
-  const turnout = funnel.eligible > 0 ? (funnel.voted / funnel.eligible) * 100 : 0
-
+  const current = data.elections.filter((row) => row.effective_status !== 'archived')
+  const running = current.filter((row) => row.effective_status === 'open' || row.effective_status === 'paused')
+  const eligible = current.reduce((sum, row) => sum + row.funnel.eligible, 0)
+  const voted = current.reduce((sum, row) => sum + row.funnel.voted, 0)
   const attention = attentionItems(data)
-
-  const firstName = data.viewer.display_name.split(' ')[0] || data.viewer.display_name
+  const hour = new Date(now).getHours()
+  const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening'
 
   return (
-    <div className="control-body">
-      <SectionHeader
-        eyebrow={longDate(data.server_time, serverOffsetMs)}
-        title={`Good ${greeting()}, ${firstName}.`}
-        description={
-          attention.length > 0
-            ? `${attention.length} ${attention.length === 1 ? 'thing needs' : 'things need'} your attention.`
-            : 'Everything is on schedule. Nothing needs you right now.'
-        }
-        actions={
-          canAccess('elections') ? (
-            <button type="button" className="btn-primary" onClick={() => onNavigate('elections')}>
-              <Icon name="plus" />
-              Create election
-            </button>
-          ) : (
-            <button type="button" className="btn-outline" onClick={reload}>
-              <Icon name="refresh" />
-              Refresh
-            </button>
-          )
-        }
+    <>
+      <PageHead
+        title={`${greeting}, ${data.viewer.display_name.split(' ')[0]}`}
+        actions={canCreate && <LinkButton variant="primary" icon="plus" href={adminHref('elections', 'new')}>New election</LinkButton>}
       />
+      {loaded.error && <Notice tone="stop">{loaded.error}</Notice>}
 
-      {error && <div className="alert alert-error" role="alert">{error}</div>}
-
-      {/* Headline counters: the state of the platform right now. */}
-      <div className="kpi-row" style={{ marginBottom: 32 }}>
-        <Kpi
-          icon="activity"
-          tone="green"
-          label="Active elections"
-          value={totals.running}
-          sub={totals.running === 1 ? '1 accepting ballots' : `${totals.running} accepting ballots`}
-        />
-        <Kpi icon="users" tone="blue" label="Registered voters" value={funnel.registered.toLocaleString()} sub="Across all elections" />
-        <Kpi
-          icon="trend"
-          tone="orange"
-          label="Average turnout"
-          value={formatPercent(turnout)}
-          sub={`${funnel.verified.toLocaleString()} identities verified`}
-        />
-        <Kpi
-          icon="warning"
-          tone="amber"
-          label="Open alerts"
-          value={openAlerts}
-          sub={openAlerts > 0 ? 'Review recommended' : 'Nothing outstanding'}
-          alert={openAlerts > 0}
-        />
-      </div>
-
-      <div style={{ marginBottom: 32 }}>
-          <div className="attention-card">
-            <div className="attention-card-head">
-              <h2>Needs your attention</h2>
-              {attention.length > 4 && <span className="cell-secondary">Showing 4 of {attention.length}</span>}
-            </div>
-
-            {attention.length === 0 ? (
-              <p className="control-muted">
-                Nothing needs you right now. Every election is on schedule and no alert is outstanding.
-              </p>
-            ) : (
-              <ul className="attention-list">
-                {attention.slice(0, 4).map((item, index) => (
-                  <li key={item.text} className={`attention attention-${item.tone}`}>
-                    <span className="attention-index">{index + 1}</span>
-                    <span className="attention-text">
-                      <strong>{item.title}</strong>
-                      <span>{item.text}</span>
-                    </span>
-                    {item.section && canAccess(item.section) && (
-                      <button type="button" onClick={() => onNavigate(item.section as string)} aria-label={`Open ${item.title}`}>
-                        <Icon name="arrow-right" />
-                      </button>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-      </div>
-
-      <h2 className="card-title" style={{ marginBottom: 14 }}>Your elections</h2>
-
-      <div className="control-grid" style={{ marginBottom: 22 }}>
-        {live.length === 0 ? (
-          <ControlCard>
-            <p className="control-muted">No elections exist yet. Create one to get started.</p>
-          </ControlCard>
-        ) : (
-          <div className="election-grid election-grid-wide">
-            {live.map((row) => (
-              <ElectionTile key={row.id} row={row} onOpen={() => onOpenWorkspace(row.id)} />
-            ))}
-          </div>
-        )}
-      </div>
-
-      <div className="control-grid control-grid-2-1">
-        <ControlCard eyebrow="Recent activity" title="Audit stream" actions={
-          <button type="button" className="btn-icon btn-icon-sm" aria-label="Open the full audit log" onClick={() => onNavigate('audit')}>
-            <Icon name="arrow-right" />
-          </button>
-        }>
-          {data.recent_activity.length === 0 ? (
-            <p className="control-muted">Nothing recorded yet.</p>
+      <div className="split split-wide">
+        <Sheet tone="slab" title="Voting now" className="now">
+          {running.length === 0 ? (
+            <NothingOpen rows={current} now={now} />
           ) : (
-            <ol className="activity-list">
-              {data.recent_activity.slice(0, 6).map((event) => (
-                <li key={event.id} className="activity-row">
-                  <span className={`activity-result activity-${event.result}`} aria-hidden="true">
-                    <Icon name={event.result === 'success' ? 'check' : 'close'} strokeWidth={2.5} />
-                  </span>
-                  <div className="activity-body">
-                    <p className="activity-summary">{event.summary}</p>
-                    <p className="activity-meta">
-                      <span>{event.actor_label || event.actor_type}</span>
-                      <code>{event.action}</code>
-                      <span title={event.created_at}>{formatAge(event.created_at)}</span>
-                      {event.result !== 'success' && <span className="activity-flag">{event.result}</span>}
-                    </p>
-                  </div>
+            <ul className="now-list">
+              {running.map((row) => (
+                <li key={row.id}>
+                  <a href={adminHref('elections', row.id)}>
+                    <span className="now-name">
+                      <PaperChip electionId={row.id} size="lg" />
+                      <span>
+                        <strong>{row.title}</strong>
+                        <span>
+                          {row.effective_status === 'paused' ? 'Paused. ' : ''}
+                          <Countdown targetAt={Date.parse(row.ends_at)} serverOffsetMs={serverOffsetMs} prefix="Closes in " />
+                        </span>
+                      </span>
+                    </span>
+                    <span className="now-count">
+                      <Figure value={row.funnel.voted} />
+                      <span>of {plural(row.funnel.eligible, 'voter')}</span>
+                    </span>
+                    <Slips value={row.funnel.voted} max={Math.max(1, row.funnel.eligible)} final={false} tone="paper" />
+                  </a>
                 </li>
               ))}
-            </ol>
+            </ul>
           )}
-        </ControlCard>
+        </Sheet>
 
-        <div className="control-stack">
-          <ControlCard
-            eyebrow="Assurance"
-            title="Security"
-            description="Sign-in activity and anything an operator should review."
-            tone={security.unacknowledged_critical > 0 ? 'danger' : security.unacknowledged_warning > 0 ? 'warn' : 'default'}
-            actions={
-              canAccess('security') ? (
-                <button type="button" className="btn-outline" onClick={() => onNavigate('security')}>
-                  Open
-                </button>
-              ) : undefined
-            }
-          >
-            <div className="mini-stats">
-              <MiniStat label="Critical alerts" value={security.unacknowledged_critical} tone={security.unacknowledged_critical > 0 ? 'danger' : 'ok'} />
-              <MiniStat label="Warnings" value={security.unacknowledged_warning} tone={security.unacknowledged_warning > 0 ? 'warn' : 'ok'} />
-              <MiniStat label="Failed sign-ins (24h)" value={security.failed_logins_24h} tone={security.failed_logins_24h > 0 ? 'warn' : 'ok'} />
-              <MiniStat label="Active sessions" value={security.active_sessions} />
-              <MiniStat label="Locked accounts" value={security.locked_accounts} tone={security.locked_accounts > 0 ? 'warn' : 'ok'} />
-              <MiniStat label="Without MFA" value={security.admins_without_mfa} tone={security.admins_without_mfa > 0 ? 'warn' : 'ok'} />
-            </div>
-            {security.recent.length > 0 && (
-              <ul className="security-peek" style={{ marginTop: 14 }}>
-                {security.recent.slice(0, 3).map((event) => (
-                  <li key={event.id} className="security-peek-row">
-                    <span className={`severity-dot severity-${event.severity}`} aria-hidden="true" />
-                    <span className="security-peek-text">{event.summary}</span>
-                    <span className="cell-secondary">{formatAge(event.created_at)}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </ControlCard>
-
-          <ControlCard
-            eyebrow="Durability"
-            title="Backups"
-            description={backup.latest ? `Newest archive is ${formatAge(backup.latest.created_at)}.` : 'No archive has been taken yet.'}
-            tone={backup.stale ? 'warn' : 'default'}
-            actions={
-              canAccess('backups') ? (
-                <button type="button" className="btn-outline" onClick={() => onNavigate('backups')}>
-                  Manage
-                </button>
-              ) : undefined
-            }
-          >
-            <div className="mini-stats">
-              <MiniStat label="Archives" value={backup.count} />
-              <MiniStat label="Total size" value={formatBytes(backup.total_size_bytes)} />
-              <MiniStat
-                label="Newest age"
-                value={backup.newest_age_seconds === null ? 'none' : formatUptime(backup.newest_age_seconds)}
-                tone={backup.stale ? 'warn' : 'ok'}
-              />
-            </div>
-            {health.issues.length > 0 && (
-              <ul className="health-issues">
-                {health.issues.map((issue) => (
-                  <li key={issue.message} className={`health-issue health-issue-${issue.severity}`}>
-                    {issue.message}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </ControlCard>
-        </div>
+        <Sheet tone="buff" title="Needs attention" className="attention">
+          {attention.length === 0 ? (
+            <p>Nothing right now. There are no open alerts and the backup is recent.</p>
+          ) : (
+            <ul className="attention-list">
+              {attention.map((item) => (
+                <li key={item.title}>
+                  {canAccess(item.section) ? (
+                    <a href={adminHref(item.section)}>
+                      <AttentionText {...item} />
+                      <Icon name="chevron-right" />
+                    </a>
+                  ) : (
+                    <AttentionText {...item} />
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </Sheet>
       </div>
 
-      {approvals.length > 0 && (
-        <ControlCard
-          eyebrow="Second signature"
-          title="Approvals awaiting a second administrator"
-          description="These operations are blocked until a different administrator decides them."
-          actions={
-            canAccess('security') ? (
-              <button type="button" className="btn-outline" onClick={() => onNavigate('security')}>
-                Review
-              </button>
-            ) : undefined
-          }
+      <Stats>
+        <Stat label="Elections" value={current.length} sub={`${data.totals.drafts} in draft`} />
+        <Stat label="Registered voters" value={<Figure value={data.totals.registered_voters} />} />
+        <Stat label="Votes cast" value={<Figure value={data.totals.ballots} />} />
+        <Stat label="Turnout" value={<Figure value={eligible > 0 ? (voted / eligible) * 100 : 0} format={percent} />} sub="Across current elections" />
+      </Stats>
+
+      {current.length > 0 && <Calendar rows={current} now={now} />}
+
+      {data.recent_activity.length > 0 && (
+        <Sheet
+          title="Recent activity"
+          actions={canAccess('audit') && <LinkButton size="sm" href={adminHref('audit')}>Open audit log</LinkButton>}
         >
-          <ul className="approval-list">
-            {approvals.map((approval) => (
-              <li key={approval.id} className="approval-row">
-                <div className="approval-row-body">
-                  <p className="cell-primary">{approval.action}</p>
-                  <p className="cell-secondary">
-                    Requested by {approval.requested_by_label} {formatAge(approval.requested_at)} &middot;{' '}
-                    <code>{approval.permission}</code>
-                  </p>
-                  {approval.justification && <p className="approval-justification">&ldquo;{approval.justification}&rdquo;</p>}
-                </div>
-                <span className={`pill pill-${approval.status === 'pending' ? 'pending' : 'draft'}`}>{approval.status}</span>
+          <ol className="history">
+            {data.recent_activity.slice(0, 8).map((event) => (
+              <li key={event.id}>
+                <time dateTime={event.created_at}>{formatAge(event.created_at, now)}</time>
+                <div className="history-text"><p>{event.summary}</p></div>
+                <span className="muted history-meta">{actorName(event)}</span>
               </li>
             ))}
-          </ul>
-        </ControlCard>
+          </ol>
+        </Sheet>
       )}
+    </>
+  )
+}
 
-      {running.length === 0 && totals.elections > 0 && (
-        <ControlCard title="Nothing is open" tone="warn">
-          <p>
-            No election is currently accepting ballots. Open one from the{' '}
-            <button type="button" className="link-button" onClick={() => onNavigate('elections')}>
-              elections list
-            </button>{' '}
-            when its scheduled start time arrives.
-          </p>
-        </ControlCard>
-      )}
+/** When nothing is open, say what opens next instead of showing an empty box. */
+function NothingOpen({ rows, now }: { rows: DashboardElectionRow[]; now: number }): ReactNode {
+  const next = rows
+    .filter((row) => row.effective_status === 'scheduled' && Date.parse(row.starts_at) > now)
+    .sort((a, b) => Date.parse(a.starts_at) - Date.parse(b.starts_at))[0]
+  const uncertified = rows.filter((row) => row.effective_status === 'closed').length
+  return (
+    <div className="now-none">
+      <p className="now-none-title">No election is open.</p>
+      {next && <p>Next is <a href={adminHref('elections', next.id)}>{next.title}</a>, opening {formatInZoneShort(next.starts_at, next.timezone)}.</p>}
+      {uncertified > 0 && <p><a href={adminHref('results')}>{plural(uncertified, 'closed election')}</a> still {uncertified === 1 ? 'needs its result' : 'need results'} certified.</p>}
     </div>
   )
 }
 
-/* ---------------------------------------------------------------- pieces --- */
+/* ------------------------------------------------------------- calendar --- */
 
-function Kpi({ icon, tone, label, value, sub, alert }: {
-  icon: IconName
-  tone: 'blue' | 'green' | 'amber' | 'orange' | 'red'
-  label: string
-  value: React.ReactNode
-  sub?: string
-  alert?: boolean
-}) {
-  return (
-    <div className={`kpi${alert ? ' kpi-warn' : ''}`}>
-      <div className="stat-card-top">
-        <span className={`icon-tile icon-tile-sm tile-${tone}`}>
-          <Icon name={icon} />
-        </span>
-        <span className="kpi-label">{label}</span>
-      </div>
-      <span className="kpi-value">{value}</span>
-      {sub && <span className={`kpi-sub${tone === 'green' && !alert ? ' kpi-sub-good' : ''}`}>{sub}</span>}
-    </div>
-  )
-}
+const DAY = 86_400_000
 
-/**
- * One election, as a card.
- *
- * The card answers three questions in a fixed order — what is it, how is it
- * going, and when does it change — and the whole card is the way into the
- * election. The turnout bar sits between the numbers and the date because it is
- * the only element that shows a proportion rather than a value.
- */
-function ElectionTile({ row, onOpen }: {
-  row: DashboardData['elections'][number]
-  onOpen: () => void
-}) {
-  return (
-    <button type="button" className="election-card" onClick={onOpen}>
-      <div className="election-card-top">
-        <StatusBadge status={row.status} effective={row.effective_status} />
-      </div>
-      <h2>{row.title}</h2>
-      <p className="election-card-desc">
-        {ELECTION_TYPE_LABELS[row.election_type as ElectionType] ?? row.election_type}, {row.candidate_count}{' '}
-        {row.candidate_count === 1 ? 'candidate' : 'candidates'}
-      </p>
-      <div className="election-tally">
-        <div>
-          <Eyebrow>Turnout</Eyebrow>
-          <strong>{formatPercent(row.funnel.turnout, 0)}</strong>
-        </div>
-        <div>
-          <Eyebrow>Votes cast</Eyebrow>
-          <strong>{row.funnel.voted === 0 ? '—' : row.funnel.voted.toLocaleString()}</strong>
-        </div>
-        <div>
-          <Eyebrow>Eligible</Eyebrow>
-          <strong>{row.funnel.eligible.toLocaleString()}</strong>
-        </div>
-      </div>
-      <div className="progress">
-        <div
-          className={`progress-fill${row.funnel.turnout > 0 ? '' : ' progress-fill-idle'}`}
-          style={{ width: `${Math.max(0, Math.min(100, row.funnel.turnout))}%` }}
-        />
-      </div>
-      <div className="election-card-foot">
-        <span className="election-card-when">
-          <Icon name="clock" />
-          {whenLabel(row)}
-        </span>
-        <span className="roster-arrow">
-          <Icon name="arrow-right" />
-        </span>
-      </div>
-    </button>
-  )
-}
+/** Every voting window on one time line. A bar opens its election. */
+function Calendar({ rows, now }: { rows: DashboardElectionRow[]; now: number }) {
+  const starts = rows.map((row) => Date.parse(row.starts_at)).filter(Number.isFinite)
+  const ends = rows.map((row) => Date.parse(row.ends_at)).filter(Number.isFinite)
+  if (starts.length === 0 || ends.length === 0) return <Empty title="No dates set" compact />
+  const from = Math.min(now, ...starts) - DAY / 2
+  const to = Math.max(now, ...ends) + DAY / 2
+  const at = (instant: number) => ((instant - from) / (to - from)) * 100
 
-/**
- * When this election next matters, as a single line.
- *
- * A running or scheduled poll shows the instant it changes; a closed one shows
- * when it closed; a draft has no schedule to speak of, so it says what it is.
- */
-function whenLabel(row: DashboardData['elections'][number]): string {
-  if (row.effective_status === 'open') return `Closes ${formatInZoneShort(row.ends_at, row.timezone)}`
-  if (row.effective_status === 'scheduled') return `Opens ${formatInZoneShort(row.starts_at, row.timezone)}`
-  if (row.effective_status === 'paused') return `Paused · was due to close ${formatInZoneShort(row.ends_at, row.timezone)}`
-  if (row.effective_status === 'closed') return `Closed ${formatInZoneShort(row.ends_at, row.timezone)}`
-  if (row.effective_status === 'certified') return `Certified ${formatInZoneShort(row.ends_at, row.timezone)}`
-  if (row.effective_status === 'archived') return `Archived ${formatInZoneShort(row.ends_at, row.timezone)}`
-  return 'Not scheduled yet'
-}
-
-function MiniStat({ label, value, tone }: { label: string; value: React.ReactNode; tone?: 'ok' | 'warn' | 'danger' }) {
-  return (
-    <div className={`mini-stat${tone ? ` mini-stat-${tone}` : ''}`}>
-      <span className="mini-stat-value">{value}</span>
-      <span className="mini-stat-label">{label}</span>
-    </div>
-  )
-}
-
-export function TurnoutMeter({ value, label }: { value: number; label?: string }) {
-  const bounded = Math.max(0, Math.min(100, value))
-  return (
-    <div className="meter" title={`${value.toFixed(1)}% turnout`}>
-      <div className="meter-track">
-        <div className={`meter-fill${bounded >= 50 ? ' meter-fill-good' : bounded > 0 ? ' meter-fill-mid' : ''}`} style={{ width: `${bounded}%` }} />
-      </div>
-      {label && <span className="meter-label">{label}</span>}
-      <span className="meter-value">{formatPercent(value)}</span>
-    </div>
-  )
-}
-
-/* --------------------------------------------------------------- helpers --- */
-
-function greeting(): string {
-  const hour = new Date().getHours()
-  if (hour < 12) return 'morning'
-  if (hour < 18) return 'afternoon'
-  return 'evening'
-}
-
-const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
-const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
-
-/** `TUESDAY, MAY 20, 2025` — the same voice as the reference header. */
-function longDate(instant: string, offsetMs: number): string {
-  const at = new Date(Date.parse(instant) + offsetMs)
-  if (Number.isNaN(at.getTime())) return ''
-  return `${WEEKDAYS[at.getDay()].toUpperCase()}, ${MONTHS[at.getMonth()].toUpperCase()} ${at.getDate()}, ${at.getFullYear()}`
-}
-
-/**
- * Things an operator should look at before anything else.
- *
- * A plain derivation rather than a hook, so it can be called from anywhere in the
- * render without constraining the order hooks are declared in. Each item carries a
- * title as well as a sentence, because the dark card sets them as a pair: the
- * title is what gets scanned, the sentence explains why it appeared.
- */
-function attentionItems(data: DashboardData) {
-  const items: { tone: 'critical' | 'warning' | 'info'; title: string; text: string; section?: string }[] = []
-  const { security, backup, health, approvals } = data
-
-  if (security.unacknowledged_critical > 0) {
-    items.push({
-      tone: 'critical',
-      title: `Review ${security.unacknowledged_critical} security alert${security.unacknowledged_critical === 1 ? '' : 's'}`,
-      text: 'Unusual administrator sign-in attempts were detected.',
-      section: 'security',
-    })
+  // Whole-day ticks, thinned so that no more than eight are drawn.
+  const step = Math.max(1, Math.ceil((to - from) / DAY / 8))
+  const first = new Date(from)
+  first.setHours(24, 0, 0, 0)
+  const ticks: number[] = []
+  for (let tick = first.getTime(); tick < to; tick += step * DAY) {
+    // A date this close to the “Now” label would run into it.
+    if (Math.abs(at(tick) - at(now)) > 5) ticks.push(tick)
   }
-  if (security.locked_accounts > 0) {
-    items.push({
-      tone: 'warning',
-      title: `${security.locked_accounts} account${security.locked_accounts === 1 ? '' : 's'} locked out`,
-      text: 'Repeated failed sign-ins have locked an administrator account.',
+  const sorted = [...rows].sort((a, b) => Date.parse(a.starts_at) - Date.parse(b.starts_at))
+
+  return (
+    <Sheet title="Voting windows">
+      <div className="calendar">
+        <div className="calendar-grid" aria-hidden="true">
+          {ticks.map((tick) => (
+            <span key={tick} style={{ left: `${at(tick)}%` }}>{new Date(tick).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}</span>
+          ))}
+          <span className="calendar-now" style={{ left: `${at(now)}%` }}>Now</span>
+        </div>
+        <ul>
+          {sorted.map((row) => {
+            const left = at(Date.parse(row.starts_at))
+            const width = at(Date.parse(row.ends_at)) - left
+            // A name that would run off the right-hand edge is set on the left of its bar.
+            const flip = left + width > 64
+            return (
+              <li key={row.id}>
+                <a href={adminHref('elections', row.id)} data-paper={paperFor(row.id)} data-status={row.effective_status} data-flip={flip || undefined}>
+                  <span className="calendar-bar" style={{ left: `${left}%`, width: `${width}%` }} />
+                  <span className="calendar-name" style={flip ? { right: `${100 - left}%` } : { left: `${left + width}%` }}>{row.title}</span>
+                  <span className="sr-only">
+                    , {formatInZoneShort(row.starts_at, row.timezone)} to {formatInZoneShort(row.ends_at, row.timezone)}
+                  </span>
+                </a>
+              </li>
+            )
+          })}
+        </ul>
+      </div>
+    </Sheet>
+  )
+}
+
+/* ------------------------------------------------------------ attention --- */
+
+type AttentionItem = { title: string; text: string; section: string }
+
+function AttentionText({ title, text }: AttentionItem) {
+  return (
+    <span>
+      <strong>{title}</strong>
+      <span>{text}</span>
+    </span>
+  )
+}
+
+/** What needs a person, most urgent first. */
+function attentionItems({ security, backup, health, approvals }: DashboardData): AttentionItem[] {
+  const items: (AttentionItem | false)[] = [
+    security.unacknowledged_critical > 0 && {
+      title: plural(security.unacknowledged_critical, 'critical alert'),
+      text: 'Nobody has acknowledged them yet.',
       section: 'security',
-    })
-  }
-  if (security.admins_without_mfa > 0) {
-    items.push({
-      tone: 'warning',
-      title: 'Second factors not enrolled',
-      text: `${security.admins_without_mfa} active administrator${security.admins_without_mfa === 1 ? ' has' : 's have'} no second factor.`,
+    },
+    ...health.issues
+      .filter((issue) => issue.severity === 'critical')
+      .map((issue) => ({ title: 'Server problem', text: issue.message, section: 'settings' })),
+    approvals.length > 0 && {
+      title: `${plural(approvals.length, 'request')} waiting for approval`,
+      text: 'A second admin has to approve or reject.',
       section: 'security',
-    })
-  }
-  if (backup.stale) {
-    items.push({
-      tone: backup.newest_age_seconds === null ? 'warning' : 'info',
-      title: backup.newest_age_seconds === null ? 'No backup has ever been taken' : 'Refresh the backup archive',
-      text:
-        backup.newest_age_seconds === null
-          ? 'Nothing on this server is recoverable yet.'
-          : `The newest backup is ${formatUptime(backup.newest_age_seconds)} old.`,
+    },
+    security.locked_accounts > 0 && {
+      title: plural(security.locked_accounts, 'locked account'),
+      text: 'Too many wrong passwords.',
+      section: 'security',
+    },
+    backup.stale && {
+      title: backup.newest_age_seconds === null ? 'No backup yet' : 'Backup is out of date',
+      text: backup.newest_age_seconds === null ? 'Nothing here could be recovered after a failure.' : `The newest is ${formatUptime(backup.newest_age_seconds)} old.`,
       section: 'backups',
-    })
-  }
-  if (health.status !== 'ok') {
-    for (const issue of health.issues.filter((item) => item.severity !== 'info').slice(0, 1)) {
-      items.push({ tone: issue.severity === 'critical' ? 'critical' : 'warning', title: 'System health needs review', text: issue.message, section: 'settings' })
-    }
-  }
-  if (approvals.length > 0) {
-    items.push({
-      tone: 'info',
-      title: `${approvals.length} approval request${approvals.length === 1 ? '' : 's'} pending`,
-      text: 'A second administrator is needed before these can run.',
+    },
+    security.admins_without_mfa > 0 && {
+      title: `${plural(security.admins_without_mfa, 'admin')} without two-step sign-in`,
+      text: 'A password alone lets someone in.',
       section: 'security',
-    })
-  }
-  return items
+    },
+  ]
+  return items.filter((item): item is AttentionItem => Boolean(item)).slice(0, 5)
 }

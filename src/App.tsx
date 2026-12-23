@@ -6,10 +6,8 @@
  * offset, and the routing between them. There is deliberately no offline voting
  * path: the server is the only authority for election state and timing.
  *
- * There is no landing page. There was one — a long, scrolling argument about why
- * the product could be trusted — and it is gone, along with the route. `#/` is the
- * front door now: the root of the product is its way in, and a reader who lands on
- * a bare host with no session is two clicks from a ballot.
+ * There is no landing page. `#/` is the front door: the root of the product is its
+ * way in, and a reader who lands on a bare host is two clicks from a ballot.
  *
  * `#/enter` is the same screen and is kept as an explicit route, because it is what
  * people bookmark and what the exit controls name. It is a separate surface from the
@@ -18,7 +16,7 @@
  * would be a form in the way of the thing the product is actually for.
  */
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   fetchState,
   forgetVoterSession,
@@ -28,14 +26,16 @@ import {
   voterSessionElection,
   type Bootstrap,
 } from './lib/api'
-import { AdminApp } from './admin/AdminApp'
 import { Doorway } from './ui/Doorway'
 import { VoterFlow } from './voter/VoterFlow'
 import { TopBar, SiteFoot } from './ui/Shell'
 import { LegalPage, isLegalPage, type LegalPageId } from './ui/LegalPages'
-import { Icon } from './ui/Icon'
 import { Onboarding, VOTER_STEPS, replayOnboarding } from './ui/Onboarding'
-import { Alert, Spinner } from './ui/primitives'
+import { Button, Loading, Notice, Sheet } from './ui/kit'
+
+// The console is most of the code and none of the voter's business, so a voter's
+// browser never downloads it.
+const AdminApp = lazy(() => import('./admin/AdminApp').then((module) => ({ default: module.AdminApp })))
 
 type Surface = 'start' | 'voter' | 'admin'
 
@@ -57,6 +57,17 @@ function readSurface(): Surface {
   if (hash.startsWith('enter')) return 'start'
   // The root, and anything unrecognised, is the front door.
   return 'start'
+}
+
+/** The election named in `#/vote/<id>`, so a link can open one ballot directly. */
+function readElectionId(): string | null {
+  const match = /^#\/vote\/(.+)$/.exec(window.location.hash)
+  if (!match) return null
+  try {
+    return decodeURIComponent(match[1])
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -86,6 +97,7 @@ export default function App() {
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null)
   const [surface, setSurface] = useState<Surface>(readSurface)
   const [legal, setLegal] = useState<LegalPageId | null>(readLegal)
+  const [electionId, setElectionId] = useState<string | null>(readElectionId)
   // The surface a document was opened from, so its back control can name a real
   // destination. Seeded from the current hash so a document opened cold — pasted
   // in a new tab — still has somewhere sensible to go back to.
@@ -129,121 +141,64 @@ export default function App() {
       if (!nextLegal) setDocumentFrom(nextSurface)
       setSurface(nextSurface)
       setLegal(nextLegal)
+      setElectionId(readElectionId())
     }
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
   }, [])
 
   /*
-   * The route the reader is on, and the arrival.
-   *
-   * Declared here rather than beside the surfaces because two branches — the
-   * documents and the loading states — return long before the bootstrap exists, and
-   * a deep link to any of them should not arrive with a flourish either.
-   *
-   * `route` is the key for the surface frame below, so it is deliberately made of
-   * nothing but the route itself. It is tempting to put the server revision or a
-   * reload counter in there as well; that would replay the transition every ten
-   * seconds when the poll lands, which is the failure mode that makes a page feel
-   * broken rather than considered.
-   *
-   * The direction is not read from history, because a hash router has none. It comes
-   * from what is being entered, and that is enough: the portal and the console are
-   * places you *go into*, and the door and the documents are places you step back
-   * out to. So the arriving content rises when you go in and settles when you come
-   * back — the one thing a transition can tell you that a fade cannot.
-   */
-  const route = legal ? `legal:${legal}` : surface
-  const firstPaint = useRef(true)
-  useEffect(() => { firstPaint.current = false }, [])
-  const arriving = firstPaint.current ? 'still' : legal || surface === 'start' ? 'back' : 'in'
-
-  /*
-   * Read `firstPaint` during render rather than tracking the last route in state,
-   * because of when the animation has to start. The frame remounts on the same
-   * render that changes the route, so the class it remounts *with* is the only one
-   * that can animate — a direction derived in an effect would arrive a commit too
-   * late, when the key had already changed and the animation was already over.
-   *
-   * The visible consequence is that the class reads `still` on the very first render
-   * and then corrects itself on the next one, without the frame remounting in
-   * between. That correction is inert: a CSS animation restarts on remount or on a
-   * changed `animation-name`, never on a changed class that resolves to the same
-   * property. So the door stays still on arrival and picks up a direction without
-   * ever having moved. Measured either way, `document.getAnimations()` on a cold load
-   * of `#/` returns nothing running.
-   */
-
-  /*
    * The surface frame.
    *
-   * A keyed wrapper rather than an animation on each surface, so the transition is
-   * defined once and cannot drift between them. The key is what replays it: React
-   * remounts the frame when the route changes, and a remount is the only thing that
-   * restarts a CSS animation — the same trick the lifecycle readout used, back when
-   * there was a lifecycle.
-   *
-   * `still` on the first paint, and that is the front door's whole argument: a door
-   * whose job is to be gone must not arrive with a flourish. It is also the fastest
-   * possible first render, and a transition on first paint delays the one thing
-   * every reader came for.
-   *
-   * Only the incoming surface moves. The outgoing one is never held on screen, so
-   * the destination paints immediately and the transition reads as arrival rather
-   * than as a wait — which is why it is 240ms and not the 400ms a two-sided
-   * cross-fade would want.
+   * Keyed by the route and nothing else, so the arrival plays when the reader
+   * moves and never when the ten-second poll lands. The page the reader arrived
+   * on stays still: a front door should not arrive with a flourish. `moved` is set
+   * during render because the class has to be right on the render that remounts
+   * the frame; one commit later the animation would already be over.
    */
+  const route = legal ? `legal:${legal}` : surface
+  const firstRoute = useRef(route)
+  const moved = useRef(false)
+  if (route !== firstRoute.current) moved.current = true
   const frame = (node: ReactNode) => (
-    <div className={`surface surface--${arriving}`} key={route}>{node}</div>
+    <div className={moved.current ? 'surface surface-in' : 'surface'} key={route}>
+      {node}
+    </div>
   )
 
-  /*
-   * The three documents render before anything else, including the connection
-   * attempt. They are the same text on every machine and they have nothing to do
-   * with the database, so a person whose election server is down should still be
-   * able to read the privacy notice.
-   *
-   * They take the frame on the same terms as everything else, and that matters more
-   * here than anywhere: a document is the one page somebody arrives at from a link
-   * in somebody else's email, on a cold load, having never seen the product. It
-   * should behave like a page rather than like something that rendered.
-   */
+  // A new page starts at its top. The browser does this for real navigations, not
+  // for hash changes.
+  useEffect(() => {
+    if (moved.current) window.scrollTo(0, 0)
+  }, [route])
+
+  // The documents have nothing to do with the database, so they render before the
+  // connection is even attempted.
   if (legal) {
-    return frame(
-      <LegalPage
-        id={legal}
-        backTo={surfaceRoute(documentFrom)}
-        backLabel={BACK_LABEL[documentFrom]}
-      />,
-    )
+    return frame(<LegalPage id={legal} backTo={surfaceRoute(documentFrom)} backLabel={BACK_LABEL[documentFrom]} />)
   }
 
-  if (loading) return <Spinner label="Connecting to the election server…" />
+  if (loading) return <Loading label="Connecting to the election server…" />
 
   if (offline) {
     return (
-      <div className="page-shell">
+      <div className="page">
         <TopBar />
-        <div className="page-center">
-          <div className="auth-card" style={{ textAlign: 'center' }}>
-            <span className="icon-tile icon-tile-lg tile-red" style={{ margin: '0 auto 18px' }}>
-              <Icon name="warning" />
-            </span>
-            <h1>Server unavailable</h1>
-            <p className="card-subtitle">{offline}</p>
-            <p className="voter-info-note" style={{ marginTop: 18 }}>
-              Start the election server, then reload this page:
-            </p>
-            <pre className="code-block startup-command">npm run dev</pre>
-            <Alert tone="warn" >
-              Voting is disabled while the server is unreachable. Election timing, eligibility and the one-vote rule are
-              all enforced on the server, so there is no safe offline mode for casting ballots.
-            </Alert>
-            <button type="button" className="btn-primary btn-block btn-lg" onClick={() => void load()}>
-              Retry
-            </button>
-          </div>
-        </div>
+        <main className="offline">
+          <Sheet>
+            <h1>The election server isn&rsquo;t answering</h1>
+            <p>{offline}</p>
+            <p>Start it in the project folder, then try again:</p>
+            <code className="command">npm run dev</code>
+            <Notice tone="soon">
+              Voting is off while the server is unreachable. Election timing, eligibility and the one-vote rule are all
+              enforced there, so there is no safe way to cast a ballot offline.
+            </Notice>
+            <Button variant="primary" size="lg" icon="refresh" onClick={() => void load()}>
+              Try again
+            </Button>
+          </Sheet>
+        </main>
         <SiteFoot sub="No election data is cached in this browser." />
       </div>
     )
@@ -252,98 +207,76 @@ export default function App() {
   /*
    * Leave the portal.
    *
-   * This control set `location.hash = '#/vote'` while already on `#/vote`, so it
-   * did nothing at all — assigning a hash to its current value fires no event and
-   * navigates nowhere. It looked like a working link and was not one.
-   *
-   * What it should do is end the session, not just change the address. A button
-   * labelled "Exit portal" that leaves the voter cookie live is worse than no
-   * button: the next person at a shared machine lands inside the previous
-   * voter's session, which is exactly the failure this product is about. So it
-   * revokes on the server first, then navigates to the front door at `#/enter`.
-   *
-   * The server call is allowed to fail. Someone on a machine with no election
-   * server still has to be able to leave the page.
+   * This ends the session as well as changing the address. An exit that leaves
+   * the voter cookie live would drop the next person at a shared machine into the
+   * previous voter's session. The server call may fail: somebody on a machine
+   * with no election server still has to be able to leave the page.
    */
   const exitPortal = async () => {
-    const electionId = voterSessionElection()
-    if (electionId) {
+    const signedInTo = voterSessionElection()
+    if (signedInTo) {
       try {
-        await voterApi.logout(electionId)
+        await voterApi.logout(signedInTo)
       } catch {
-        // Nothing to do. The local session is forgotten below either way, and the
-        // server treats an absent session as already signed out.
+        // The local session is forgotten below either way, and the server treats
+        // an absent session as already signed out.
       }
     }
     forgetVoterSession()
-    // `#/enter` rather than `#/`, even though the root now resolves to the same
-    // screen. Leaving the portal is an act of finishing with voting, and the door is
-    // the page whose whole job is offering the two ways in — so it is where somebody
-    // who has just left the voter portal expects to be able to choose again. Naming
-    // it explicitly also means this keeps working if the root is ever pointed at
-    // something else.
     window.location.hash = '#/enter'
     void load()
   }
 
-  if (!bootstrap) return <Spinner />
+  if (!bootstrap) return <Loading />
 
   const serverOffsetMs = getServerOffset()
 
-  /*
-   * The front door, and what a bare host lands on: the landing page with its two
-   * ways in. The administrator way in is a link to `#/admin`, which shows the
-   * sign-in page while signed out, so sign-in has an address of its own that can
-   * be bookmarked and refreshed.
-   */
   if (surface === 'start') {
-    return frame(
-      <Doorway />,
-    )
+    return frame(<Doorway elections={bootstrap.elections} serverOffsetMs={serverOffsetMs} />)
   }
 
-  // The administration console owns the whole page. It is a separate surface with
-  // its own navigation and identity strip, and deliberately does not share the
-  // voter portal's header or footer: an operator's screen and a voter's screen
-  // should not be the same screen.
+  // The console owns the whole page and shares no chrome with the voter portal: an
+  // operator's screen and a voter's screen should not look like the same screen.
   if (surface === 'admin') {
     return frame(
-      <AdminApp
-        serverOffsetMs={serverOffsetMs}
-        needsBootstrap={!bootstrap.admins_exist}
-        publicElections={bootstrap.elections}
-        session={bootstrap.session}
-        onSessionChange={() => void load()}
-        onChanged={() => void load()}
-      />,
+      <Suspense fallback={<Loading label="Opening the console…" />}>
+        <AdminApp
+          serverOffsetMs={serverOffsetMs}
+          needsBootstrap={!bootstrap.admins_exist}
+          publicElections={bootstrap.elections}
+          session={bootstrap.session}
+          onSessionChange={() => void load()}
+          onChanged={() => void load()}
+        />
+      </Suspense>,
     )
   }
 
   return frame(
-    <div className="app-shell">
+    <div className="page">
       <TopBar
         area="vote"
         actions={
           <>
-            <span className="topbar-status">
-              <Icon name="lock" />
-              Secure session
-            </span>
-            <button type="button" className="topbar-link" onClick={() => replayOnboarding('voter')}>
+            <Button variant="quiet" onClick={() => replayOnboarding('voter')}>
               Help
-            </button>
-            <button type="button" className="topbar-link topbar-link-outline" onClick={() => void exitPortal()}>
-              Exit
-            </button>
+            </Button>
+            <Button onClick={() => void exitPortal()}>Exit</Button>
           </>
         }
       />
-
-      <div className="app-content">
-        <VoterFlow elections={bootstrap.elections} serverOffsetMs={serverOffsetMs} onChanged={() => void load()} />
-      </div>
-
-      <SiteFoot sub="Ballot secrecy is structural, not a promise." />
+      <main className="voter">
+        <VoterFlow
+          elections={bootstrap.elections}
+          serverOffsetMs={serverOffsetMs}
+          onChanged={() => void load()}
+          electionId={electionId}
+          onElectionChange={(id) => {
+            window.location.hash = id ? `#/vote/${encodeURIComponent(id)}` : '#/vote'
+          }}
+        />
+      </main>
+      <SiteFoot sub="Your choices are never stored with your name." />
       <Onboarding id="voter" steps={VOTER_STEPS} auto={false} />
     </div>,
   )

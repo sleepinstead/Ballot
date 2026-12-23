@@ -3,12 +3,14 @@
  *
  * Ctrl/⌘ + K from anywhere in the console. It lists the sections the signed-in role
  * may open, the elections on this server and a few actions, filters as you type and
- * runs the highlighted entry on Enter. It is the fast path; the tab strip under the
- * header is the visible one.
+ * runs the highlighted entry on Enter.
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
+import { Autocomplete } from '@base-ui/react/autocomplete'
+import { Dialog as BaseDialog } from '@base-ui/react/dialog'
 import { Icon, type IconName } from '../ui/Icon'
+import { PaperChip } from '../ui/kit'
 
 export type Command = {
   id: string
@@ -16,97 +18,78 @@ export type Command = {
   hint?: string
   group: 'Go to' | 'Elections' | 'Actions'
   icon: IconName
+  /** Draws the election's paper in place of the icon. */
+  electionId?: string
   run: () => void
 }
+type CommandGroup = { value: Command['group']; items: Command[] }
 
 export function CommandPalette({ commands, onClose }: { commands: Command[]; onClose: () => void }) {
-  const [query, setQuery] = useState('')
-  const [active, setActive] = useState(0)
-  const listRef = useRef<HTMLUListElement>(null)
+  const [open, setOpen] = useState(true)
+  const chosen = useRef<Command | null>(null)
+  const groups = useMemo<CommandGroup[]>(
+    () =>
+      (['Go to', 'Elections', 'Actions'] as const)
+        .map((value) => ({ value, items: commands.filter((command) => command.group === value) }))
+        .filter((group) => group.items.length > 0),
+    [commands],
+  )
 
-  const results = useMemo(() => {
-    const needle = query.trim().toLowerCase()
-    if (!needle) return commands
-    return commands.filter((c) => `${c.label} ${c.hint ?? ''} ${c.group}`.toLowerCase().includes(needle))
-  }, [commands, query])
-
-  useEffect(() => setActive(0), [query])
-  useEffect(() => {
-    listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' })
-  }, [active])
-
-  const run = (command?: Command) => {
-    if (!command) return
-    onClose()
-    command.run()
-  }
-
-  const onKeyDown = (event: React.KeyboardEvent) => {
-    if (event.key === 'ArrowDown') {
-      event.preventDefault()
-      setActive((i) => Math.min(results.length - 1, i + 1))
-    } else if (event.key === 'ArrowUp') {
-      event.preventDefault()
-      setActive((i) => Math.max(0, i - 1))
-    } else if (event.key === 'Enter') {
-      event.preventDefault()
-      run(results[active])
-    } else if (event.key === 'Escape') {
-      onClose()
-    }
-  }
-
-  let lastGroup = ''
   return (
-    <div
-      className="cmdk-overlay"
-      role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose()
+    <BaseDialog.Root
+      open={open}
+      onOpenChange={setOpen}
+      onOpenChangeComplete={(next) => {
+        if (next) return
+        onClose()
+        chosen.current?.run()
       }}
     >
-      <div className="cmdk" role="dialog" aria-modal="true" aria-label="Command menu" onKeyDown={onKeyDown}>
-        <div className="cmdk-input">
-          <Icon name="search" />
-          <input
-            autoFocus
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="Search sections, elections and actions"
-            aria-label="Search commands"
-            role="combobox"
-            aria-expanded="true"
-            aria-controls="cmdk-list"
-            aria-activedescendant={results[active] ? `cmdk-${results[active].id}` : undefined}
-          />
-          <kbd>Esc</kbd>
-        </div>
-        <ul className="cmdk-list" id="cmdk-list" role="listbox" ref={listRef}>
-          {results.length === 0 && <li className="cmdk-empty">No matches for “{query}”.</li>}
-          {results.map((command, index) => {
-            const header = command.group !== lastGroup
-            lastGroup = command.group
-            return (
-              <li key={command.id} role="presentation">
-                {header && <p className="cmdk-group">{command.group}</p>}
-                <button
-                  type="button"
-                  id={`cmdk-${command.id}`}
-                  role="option"
-                  aria-selected={index === active}
-                  className={`cmdk-item${index === active ? ' active' : ''}`}
-                  onMouseMove={() => setActive(index)}
-                  onClick={() => run(command)}
-                >
-                  <Icon name={command.icon} />
-                  <span className="cmdk-label">{command.label}</span>
-                  {command.hint && <span className="cmdk-hint">{command.hint}</span>}
-                </button>
-              </li>
-            )
-          })}
-        </ul>
-      </div>
-    </div>
+      <BaseDialog.Portal>
+        <BaseDialog.Backdrop className="scrim" />
+        <BaseDialog.Viewport className="dialog-viewport palette-viewport">
+          <BaseDialog.Popup className="dialog palette" aria-label="Command menu">
+            <Autocomplete.Root
+              inline
+              open
+              items={groups}
+              autoHighlight="always"
+              keepHighlight
+              itemToStringValue={(command: Command) => `${command.label} ${command.hint ?? ''}`}
+            >
+              <div className="palette-input">
+                <Icon name="search" size={20} />
+                <Autocomplete.Input placeholder="Search sections, elections and actions" aria-label="Search commands" />
+              </div>
+              <Autocomplete.Empty className="pop-empty">Nothing matches that.</Autocomplete.Empty>
+              <Autocomplete.List className="palette-list">
+                {(group: CommandGroup) => (
+                  <Autocomplete.Group key={group.value} items={group.items}>
+                    <Autocomplete.GroupLabel className="palette-group">{group.value}</Autocomplete.GroupLabel>
+                    <Autocomplete.Collection>
+                      {(command: Command) => (
+                        <Autocomplete.Item
+                          key={command.id}
+                          value={command}
+                          className="option menu-item"
+                          onClick={() => {
+                            chosen.current = command
+                            setOpen(false)
+                          }}
+                        >
+                          {command.electionId ? <PaperChip electionId={command.electionId} /> : <Icon name={command.icon} size={17} />}
+                          <span className="palette-label">{command.label}</span>
+                          {command.hint && <span className="palette-hint">{command.hint}</span>}
+                        </Autocomplete.Item>
+                      )}
+                    </Autocomplete.Collection>
+                  </Autocomplete.Group>
+                )}
+              </Autocomplete.List>
+            </Autocomplete.Root>
+          </BaseDialog.Popup>
+        </BaseDialog.Viewport>
+      </BaseDialog.Portal>
+    </BaseDialog.Root>
   )
 }

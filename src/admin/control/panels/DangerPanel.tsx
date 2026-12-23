@@ -1,39 +1,46 @@
 /**
- * Destructive operations.
+ * Resetting the server.
  *
- * Resetting the platform and restoring from a backup are the two operations that
- * destroy real records, so they are gathered on one screen behind heavy
- * confirmation rather than scattered through the interface where they could be
- * triggered by a stray click.
- *
- * Nothing here is a shortcut. The typed phrase, the two-person approval, the
- * pre-operation snapshot and the audit entry are all enforced or performed
- * server side; this screen exists so an operator cannot perform them by accident.
+ * It sits on its own page so a stray press elsewhere can't reach it. The typed
+ * word, the second admin and the backup taken first are all enforced by the
+ * server. This page makes sure the person asking knows what they are asking for.
  */
 
 import { useState } from 'react'
 import { controlApi } from '../../../lib/api'
 import { roleHas, type AdminRole } from '../../../lib/rbac'
-import { Alert } from '../../../ui/primitives'
-import { ConfirmDialog, type ConfirmOptions } from '../ConfirmDialog'
+import { Button, CheckField, Notice, PageHead, Sheet } from '../../../ui/kit'
+import { useConfirm } from '../ConfirmDialog'
 import { useElevation } from '../elevation'
-import { ControlCard, SectionHeader, formatInstant } from '../shared'
+import { Denied } from '../shared'
 
 export function DangerPanel({ role, onChanged }: { role: AdminRole; onChanged: () => void }) {
-  const canReset = roleHas(role, 'system.reset')
   const { run } = useElevation()
+  const confirm = useConfirm()
   const [keepAdmins, setKeepAdmins] = useState(true)
-  const [confirm, setConfirm] = useState<ConfirmOptions | null>(null)
   const [busy, setBusy] = useState(false)
-  const [notice, setNotice] = useState<string | null>(null)
+  const [done, setDone] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(null)
 
+  if (!roleHas(role, 'system.reset')) return <Denied what="the server reset" />
+
   const reset = async () => {
+    const answer = await confirm({
+      title: 'Delete everything on this server?',
+      confirmLabel: 'Reset server',
+      tone: 'danger',
+      requireTyped: 'RESET',
+      body: (
+        <p>
+          Every election, vote, voter and audit record is deleted.
+          {!keepAdmins && ' So are all admin accounts. You will be signed out, and the next person to open this page creates the first account.'}
+        </p>
+      ),
+      footnote: 'A second admin has to approve this.',
+    })
+    if (!answer) return
     setBusy(true)
     setError(null)
-    // Dismiss the confirmation before the elevation dialog opens, so the two
-    // never stack.
-    setConfirm(null)
     const outcome = await run(
       {
         permission: 'system.reset',
@@ -41,124 +48,40 @@ export function DangerPanel({ role, onChanged }: { role: AdminRole; onChanged: (
           permission: 'system.reset',
           action: 'system.reset',
           resource: 'platform',
-          payloadSummary: `Destroy every election, ballot, voter roll entry and audit record on this server${
-            keepAdmins ? ', keeping administrator accounts' : ', including all administrator accounts'
-          }.`,
+          payloadSummary: `Delete every election, ballot, voter and audit record on this server, ${keepAdmins ? 'keeping admin accounts' : 'including all admin accounts'}.`,
           justification: '',
         },
       },
       (approvalToken) => controlApi.resetSystem(keepAdmins, approvalToken),
     )
     setBusy(false)
-    if (outcome.status === 'failed') {
-      setError(outcome.error)
-      return
-    }
-    if (outcome.status === 'cancelled') return
-    setNotice(
-      `Platform reset complete. A safety archive (#${outcome.value.safetyBackupId}) was taken first. Reload to see the empty platform.`,
-    )
+    if (outcome.status === 'failed') setError(outcome.error)
+    if (outcome.status !== 'done') return
+    setDone(outcome.value.safetyBackupId)
     onChanged()
   }
 
   return (
-    <div className="control-body">
-      <SectionHeader
-        eyebrow="Admin workspace"
-        title="Destructive operations"
-        description="Operations that destroy recorded data. Each one takes an automatic archive first, requires a second administrator's approval, and is written to the audit trail."
-      />
-
-      {notice && <Alert tone="success">{notice}</Alert>}
-      {error && <Alert tone="error">{error}</Alert>}
-
-      <ControlCard
-        eyebrow="Irreversible"
-        title="Reset all platform data"
-        description="Returns the platform to a freshly installed state."
-        tone="danger"
-      >
-        <Alert tone="error">
-          This destroys every election, every ballot cast, every voter roll entry and the entire audit trail. It cannot
-          be undone from the interface.
-        </Alert>
-
-        <ul className="danger-list">
-          <li>All elections, their schedules, rules and eligibility configuration are deleted.</li>
-          <li>All candidates and every ballot cast are deleted.</li>
-          <li>All voter roll entries, including contact details, are deleted.</li>
-          <li>The audit trail is deleted, so this reset cannot itself be reviewed afterwards.</li>
-          <li>
-            {keepAdmins
-              ? 'Administrator accounts, their sessions and platform settings are kept, so you stay signed in.'
-              : 'Administrator accounts and sessions are also deleted, which signs everyone out and requires a new first account.'}
-          </li>
+    <>
+      <PageHead title="Reset server" description="Returns this server to the state it was in when it was first installed." />
+      {done !== null && <Notice tone="open" title="The server was reset">Backup {done} was taken first and is listed under Backups.</Notice>}
+      {error && <Notice tone="stop">{error}</Notice>}
+      <Sheet tone="danger" title="What is deleted" className="danger-sheet">
+        <ul className="bullets">
+          <li>Every election, with its schedule, rules and candidates</li>
+          <li>Every vote</li>
+          <li>Every voter, with their contact details</li>
+          <li>The audit log, including any record of this reset</li>
         </ul>
-
-        <label className="checkbox">
-          <input
-            type="checkbox"
-            checked={keepAdmins}
-            disabled={!canReset}
-            onChange={(event) => setKeepAdmins(event.target.checked)}
-          />
-          Keep administrator accounts and platform settings
-        </label>
-
-        {canReset ? (
-          <button
-            type="button"
-            className="btn-danger"
-            disabled={busy}
-            onClick={() =>
-              setConfirm({
-                title: 'Reset all platform data?',
-                confirmLabel: 'Reset the platform',
-                tone: 'danger',
-                requireTyped: 'RESET',
-                body: (
-                  <>
-                    <p>
-                      <strong>Every election, ballot, voter and audit record on this server will be permanently
-                      destroyed.</strong>
-                    </p>
-                    <p>
-                      A full archive is taken immediately before the reset, so this is technically recoverable by an
-                      administrator who still has access afterwards &mdash; but only if they act on it.
-                    </p>
-                    {!keepAdmins && (
-                      <p>
-                        Administrator accounts will be deleted too. You will be signed out and the server will ask
-                        someone to create the first account again.
-                      </p>
-                    )}
-                    <p className="cell-secondary">
-                      Taken at {formatInstant(new Date().toISOString())} on this machine.
-                    </p>
-                  </>
-                ),
-                footnote:
-                  'A reset needs a second administrator to approve it, because it removes the audit trail that would otherwise record it.',
-              })
-            }
-          >
-            Reset all platform data…
-          </button>
-        ) : (
-          <Alert tone="warn">
-            Your role does not permit a platform reset. The server refuses the request independently of this screen.
-          </Alert>
-        )}
-      </ControlCard>
-
-      {confirm && (
-        <ConfirmDialog
-          options={confirm}
-          busy={busy}
-          onCancel={() => setConfirm(null)}
-          onConfirm={() => void reset()}
+        <CheckField
+          checked={keepAdmins}
+          onChange={setKeepAdmins}
+          label="Keep admin accounts and server settings"
+          detail={keepAdmins ? 'You stay signed in.' : 'Everyone is signed out and a new first account is needed.'}
         />
-      )}
-    </div>
+        <p>A full backup is taken first, and a second admin has to approve.</p>
+        <Button variant="danger" icon="trash" loading={busy} onClick={() => void reset()}>Reset server</Button>
+      </Sheet>
+    </>
   )
 }

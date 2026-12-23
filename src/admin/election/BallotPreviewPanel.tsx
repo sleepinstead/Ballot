@@ -1,179 +1,110 @@
 /**
- * Ballot preview.
+ * The ballot as voters will get it, beside what still has to be fixed.
  *
- * Renders exactly the options and rules a voter will see, in the order they will
- * see them, alongside a readiness check. This is the screen an administrator
- * uses to confirm a ballot is correct before it is published, so the preview
- * reads from the same server payload the voter receives rather than from a
- * separate client-side projection.
+ * The options, their order and the rules come from the same payload the voter's
+ * page reads, and the paper is drawn with the voter page's own classes, so this
+ * can't drift from the real thing.
  */
 
-import { electionApi } from '../../lib/api'
 import { useEffect, useState } from 'react'
+import { electionApi } from '../../lib/api'
 import type { BallotPreview } from '../../lib/types'
 import { formatInZone } from '../../lib/time'
-import { Alert, Eyebrow, Spinner, StatusBadge, Switch } from '../../ui/primitives'
-import { Icon } from '../../ui/Icon'
+import { Facts, Loading, Notice, Segments, Sheet, paperFor } from '../../ui/kit'
 
-export function BallotPreviewPanel({ electionId, serverOffsetMs }: { electionId: string; serverOffsetMs: number }) {
+export function BallotPreviewPanel({ electionId, refreshKey }: { electionId: string; refreshKey: number }) {
   const [preview, setPreview] = useState<BallotPreview | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [asVoter, setAsVoter] = useState(false)
+  const [width, setWidth] = useState<'phone' | 'desktop'>('desktop')
 
   useEffect(() => {
     let cancelled = false
-    const load = async () => {
-      const result = await electionApi.preview(electionId)
+    void electionApi.preview(electionId).then((result) => {
       if (cancelled) return
-      if (!result.ok) setError(result.error)
-      else {
-        setPreview(result.value.preview)
-        setError(null)
-      }
-    }
-    void load()
+      if (result.ok) setPreview(result.value.preview)
+      setError(result.ok ? null : result.error)
+    })
     return () => {
       cancelled = true
     }
-  }, [electionId])
+  }, [electionId, refreshKey])
 
-  if (error) return <Alert tone="error">{error}</Alert>
-  if (!preview) return <Spinner label="Building ballot preview…" />
+  if (error && !preview) return <Notice tone="stop">{error}</Notice>
+  if (!preview) return <Loading label="Laying out the ballot…" />
 
-  const { election, options, rules, blockers, warnings } = preview
+  const { election, options, rules } = preview
+  // Once it is published these checks have been passed, and would only confuse.
+  const draft = election.status === 'draft'
+  const blockers = draft ? preview.blockers : []
+  const warnings = draft ? preview.warnings : []
 
   return (
-    <div className="panel">
-      <div className="panel-head">
-        <div>
-          <Eyebrow>Ballot preview</Eyebrow>
-          <h2 style={{ marginTop: 9 }}>What a voter will see</h2>
-          <p>Read from the same server payload the voter interface receives, in the order they will receive it.</p>
-        </div>
-        <Switch
-          checked={asVoter}
-          onChange={setAsVoter}
-          label="Show voter framing"
-          detail="Wrap the ballot in the voter's own header and card"
+    <div className="split split-side">
+      <div className="proof">
+        <Segments
+          label="Preview size"
+          value={width}
+          onChange={setWidth}
+          items={[
+            { value: 'desktop', label: 'Desktop' },
+            { value: 'phone', label: 'Phone' },
+          ]}
         />
-      </div>
-
-      {blockers.length > 0 && (
-        <Alert tone="error">
-          <strong>Cannot publish yet:</strong>
-          <ul>
-            {blockers.map((item) => (
-              <li key={item}>{item}</li>
-            ))}
-          </ul>
-        </Alert>
-      )}
-      {warnings.length > 0 && (
-        <Alert tone="warn">
-          <strong>Worth reviewing:</strong>
-          <ul>
-            {warnings.map((item) => (
-              <li key={item}>{item}</li>
-            ))}
-          </ul>
-        </Alert>
-      )}
-      {blockers.length === 0 && warnings.length === 0 && <Alert tone="success">This ballot is complete and ready to publish.</Alert>}
-
-      <div className="preview-meta">
-        <div>
-          <span className="preview-meta-label">Status</span>
-          <StatusBadge status={election.status} effective={election.effective_status} />
-        </div>
-        <div>
-          <span className="preview-meta-label">Opens</span>
-          <span>{formatInZone(election.starts_at, election.timezone)}</span>
-        </div>
-        <div>
-          <span className="preview-meta-label">Closes</span>
-          <span>{formatInZone(election.ends_at, election.timezone)}</span>
-        </div>
-        <div>
-          <span className="preview-meta-label">Selections allowed</span>
-          <span>{rules.votesPerVoter}</span>
-        </div>
-        <div>
-          <span className="preview-meta-label">Identity check</span>
-          <span>{rules.requireOtp ? 'One-time codes' : 'Identifier only'}</span>
-        </div>
-        <div>
-          <span className="preview-meta-label">Eligible voters</span>
-          <span>{election.eligible_count}</span>
-        </div>
-      </div>
-
-      {asVoter && (
-        <div className="preview-voter-frame">
-          {/* The voter's own frame, not a decoration: an administrator checking a
-              ballot should see the card a voter will see, header and all. */}
-          <div className="topbar preview-bar">
-            {/* The same row the real navigation bar uses, so this miniature cannot
-                drift from the bar a voter sees. Display only: nothing here is a link. */}
-            <div className="topbar-row">
-              <span className="brand">
-                <span className="brand-name">
-                  Ballot<span className="brand-dot">.</span>
-                </span>
-              </span>
-              <span className="topbar-nav">
-                <span className="topbar-link" aria-current="page">Vote</span>
-                <span className="topbar-link">Admin</span>
-              </span>
-              <span className="topbar-center" />
-              <span className="topbar-actions">
-                <span className="topbar-status">
-                  <Icon name="lock" />
-                  Secure session
-                </span>
-              </span>
-            </div>
-          </div>
-          <div className="preview-voter-body">
-            <Eyebrow tone="blue">
-              {election.eligibility.identifierLabel || 'Identifier'} required
-            </Eyebrow>
-            <h3 className="preview-voter-title">{election.title}</h3>
-            <p className="preview-voter-lede">
-              {rules.votesPerVoter === 1
-                ? 'Select one option. You may only cast one vote, and this action cannot be undone.'
-                : `Select ${rules.votesPerVoter} options. This action cannot be undone.`}
+        <div className="proof-sheet" data-size={width} data-paper={paperFor(election.id)}>
+          <header className="proof-head">
+            <h2>{election.title}</h2>
+            <p>
+              {rules.votesPerVoter === 1 ? 'Mark one box.' : `Mark up to ${rules.votesPerVoter} boxes.`}
+              {rules.randomizeBallotOrder && ' Candidates are shuffled for each voter.'}
             </p>
-          </div>
+          </header>
+          {options.length === 0 ? (
+            <p className="proof-none">No approved candidates yet.</p>
+          ) : (
+            <ul className="ballot-options">
+              {options.map((option) => (
+                <li key={option.key} className="ballot-option proof-option" data-kind={option.kind}>
+                  <span className="mark-box mark-box-lg" aria-hidden="true" />
+                  {rules.showCandidateImages && option.image_url && option.kind === 'candidate' && <img src={option.image_url} alt="" />}
+                  <span className="ballot-option-text">
+                    <span className="ballot-option-name">{option.name}</span>
+                    {option.organization && <span className="ballot-option-org">{option.organization}</span>}
+                    {option.description && <span className="ballot-option-desc">{option.description}</span>}
+                  </span>
+                  {option.symbol && <span className="ballot-option-symbol">{option.symbol}</span>}
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
-      )}
+      </div>
 
-      {options.length === 0 ? (
-        <Alert tone="info">No options are published on this ballot yet.</Alert>
-      ) : (
-        <div className="candidate-list preview-list">
-          {options.map((option) => (
-            <label key={option.key} className={`candidate-row${option.kind !== 'candidate' ? ' special' : ''}`}>
-              <span className="radio-circle" aria-hidden="true" />
-              <input type={rules.votesPerVoter > 1 ? 'checkbox' : 'radio'} name="preview" readOnly />
-              {rules.showCandidateImages && option.image_url && option.kind === 'candidate' && (
-                <img className="candidate-photo" src={option.image_url} alt="" />
-              )}
-              <span className="candidate-info">
-                <span className="candidate-name">{option.name}</span>
-                {option.organization && <span className="candidate-party">{option.organization}</span>}
-                {option.symbol && <span className="candidate-symbol">{option.symbol}</span>}
-                {option.description && <span className="candidate-desc">{option.description}</span>}
-              </span>
-            </label>
-          ))}
-        </div>
-      )}
-
-      <p className="preview-footnote">
-        Preview generated at server time {new Date(Date.now() + serverOffsetMs).toISOString().replace('T', ' ').slice(0, 19)} UTC.
-        Ballot order is{' '}
-        {rules.randomizeBallotOrder ? 'shuffled per voter session' : 'fixed as shown above'}.
-      </p>
+      <div className="stack">
+        {blockers.length > 0 && (
+          <Notice tone="stop" title="Fix before publishing">
+            <ul className="bullets">{blockers.map((item) => <li key={item}>{item}</li>)}</ul>
+          </Notice>
+        )}
+        {warnings.length > 0 && (
+          <Notice tone="soon" title="Worth checking">
+            <ul className="bullets">{warnings.map((item) => <li key={item}>{item}</li>)}</ul>
+          </Notice>
+        )}
+        {draft && blockers.length === 0 && warnings.length === 0 && <Notice tone="open">This ballot is complete.</Notice>}
+        <Sheet title="What voters will go through">
+          <Facts
+            columns={1}
+            items={[
+              { label: 'They enter', value: election.eligibility.identifierLabel || 'Voter ID' },
+              { label: 'Identity check', value: rules.requireOtp ? 'One-time code' : 'ID only' },
+              { label: 'Choices each', value: rules.votesPerVoter },
+              { label: 'Receipt', value: rules.issueReceipts ? 'Yes, with a code' : 'No' },
+              { label: 'Opens', value: formatInZone(election.starts_at, election.timezone) },
+              { label: 'Closes', value: formatInZone(election.ends_at, election.timezone) },
+            ]}
+          />
+        </Sheet>
+      </div>
     </div>
   )
 }

@@ -132,7 +132,7 @@ const PAGES: Record<LegalPageId, { title: string; standfirst: string; blocks: Bl
       },
       {
         kind: 'p',
-        text: 'One exception, stated plainly because a notice that hides it is worthless: the typefaces are fetched from Google Fonts when the page loads, which tells Google your IP address and that you are loading this page. It carries nothing about the election — the request is made before you arrive at a form, and it contains no voter data. If that trade is not acceptable for your election, delete the font import at the top of the stylesheet; the type falls back to faces already on the machine and nothing else changes.',
+        text: 'One exception, stated plainly because a notice that hides it is worthless: the typefaces are fetched from Google Fonts when the page loads, which tells Google your IP address and that you are loading this page. It carries nothing about the election — the request is made before you arrive at a form, and it contains no voter data. If that trade is not acceptable for your election, delete the font link in index.html; the type falls back to faces already on the machine and nothing else changes.',
       },
       {
         kind: 'h2',
@@ -188,15 +188,22 @@ export function isLegalPage(hash: string): LegalPageId | null {
   return null
 }
 
+/** A document's headings, each with the blocks under it. */
+function sections(blocks: Block[]): { heading: string; body: Block[] }[] {
+  const out: { heading: string; body: Block[] }[] = []
+  for (const block of blocks) {
+    if (block.kind === 'h2') out.push({ heading: block.text, body: [] })
+    else out.at(-1)?.body.push(block)
+  }
+  return out
+}
+
 /**
- * One document, rendered in the ordinary page frame.
- *
- * The header and footer are shared rather than bespoke: a policy page that looks
- * like a different product is a policy page nobody trusts.
+ * One document, in the ordinary page frame.
  *
  * `backTo` and `backLabel` come from App, which remembers the surface the reader
- * was on when they opened this. Defaulting them to the front door would send a
- * voter who clicked through from an open election back to a sign-in form.
+ * was on when they opened this, so a voter goes back to voting rather than to a
+ * sign-in form.
  */
 export function LegalPage({
   id,
@@ -208,60 +215,43 @@ export function LegalPage({
   backLabel?: string
 }) {
   const page = PAGES[id]
-  const other = (Object.keys(PAGES) as LegalPageId[]).filter((key) => key !== id)
-
   return (
-    <div className="page-shell">
+    <div className="page">
       <TopBar />
-
-      <main className="legal-body">
-        <div className="legal-inner">
-          <div className="legal-prose">
-            {/*
-              The way out, at the top of the column and not in the header.
-
-              It was in the header's right-hand slot, beside the document's name.
-              That put a 24-character control and a heading into one 62px band and
-              pushed the heading off the edge of the screen — the two were never
-              going to fit, and the header is the one place on the page that has
-              room for exactly one short thing on the right.
-
-              The name up there was also redundant with the H1 one line below it.
-              Here the control sits on the same left edge as the rest of the
-              document, reads before the title rather than competing with it, and
-              has the whole measure if it needs one.
-            */}
-            <BackLink to={backTo} label={backLabel} />
-
-            <p className="eyebrow">Ballot.</p>
-            <h1>{page.title}</h1>
-            <p className="legal-standfirst">{page.standfirst}</p>
-
-            {page.blocks.map((block, index) => {
-              if (block.kind === 'h2') return <h2 key={index}>{block.text}</h2>
-              if (block.kind === 'ul') {
-                return (
-                  <ul key={index}>
-                    {block.items.map((item) => (
-                      <li key={item}>{item}</li>
-                    ))}
-                  </ul>
-                )
-              }
-              return <p key={index}>{block.text}</p>
-            })}
-
-            <nav className="legal-switch" aria-label="Other documents">
-              {other.map((key) => (
-                <a key={key} href={`#/${key}`}>
-                  {PAGES[key].title}
-                </a>
-              ))}
-            </nav>
-          </div>
-        </div>
+      <main className="legal">
+        <aside className="legal-side">
+          <BackLink to={backTo} label={backLabel} />
+          <nav aria-label="Documents">
+            {(Object.keys(PAGES) as LegalPageId[]).map((key) => (
+              <a key={key} href={`#/${key}`} aria-current={key === id ? 'page' : undefined}>
+                {PAGES[key].title}
+              </a>
+            ))}
+          </nav>
+        </aside>
+        <article className="legal-doc">
+          <h1>{page.title}</h1>
+          <p className="legal-intro">{page.standfirst}</p>
+          {sections(page.blocks).map((section) => (
+            <section key={section.heading} className="legal-section">
+              <h2>{section.heading}</h2>
+              <div className="legal-section-body">
+                {section.body.map((block, index) =>
+                  block.kind === 'ul' ? (
+                    <ul key={index}>
+                      {block.items.map((item) => (
+                        <li key={item}>{item}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p key={index}>{block.text}</p>
+                  ),
+                )}
+              </div>
+            </section>
+          ))}
+        </article>
       </main>
-
       <SiteFoot sub="No credentials leave this server." />
     </div>
   )

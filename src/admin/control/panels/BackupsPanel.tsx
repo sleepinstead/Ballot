@@ -1,329 +1,210 @@
 /**
- * Backups.
+ * Backups: how recent the newest one is, and what restoring an old one would lose.
  *
- * A backup is the only thing standing between an operator and an unrecoverable
- * mistake, so this screen is built around two questions: how current is the
- * newest archive, and what exactly would restoring this one destroy.
- *
- * Restore is the most dangerous operation on the platform. It is guarded twice:
- * the interface makes the consequence explicit and requires the backup's id to be
- * typed, and the server independently demands two-person approval, verifies the
- * archive's checksum, and snapshots the live database before overwriting it.
+ * Restoring is guarded here by typing the backup's number, and on the server by a
+ * second admin, a checksum and a fresh backup of what is about to be replaced.
  */
 
-import { useCallback, useState } from 'react'
+import { useState } from 'react'
 import { controlApi } from '../../../lib/api'
-import { roleHas, type AdminRole } from '../../../lib/rbac'
 import type { BackupRecord } from '../../../lib/adminTypes'
-import { Alert, EmptyState } from '../../../ui/primitives'
-import { ConfirmDialog, type ConfirmOptions } from '../ConfirmDialog'
+import { roleHas, type AdminRole } from '../../../lib/rbac'
+import { Badge, Button, Dialog, DialogClose, Field, Notice, PageHead, RowMenu, Sheet, Stat, Stats, TextArea, TextInput, toast } from '../../../ui/kit'
+import { useConfirm } from '../ConfirmDialog'
 import { DataTable, type Column } from '../DataTable'
 import { useElevation } from '../elevation'
-import { ControlCard, SectionHeader, formatAge, formatBytes, formatInstant, useControlData } from '../shared'
+import { LoadState, formatAge, formatBytes, formatInstant, plural, useControlData } from '../shared'
 
 const KIND_LABELS: Record<BackupRecord['kind'], string> = {
-  manual: 'Manual',
+  manual: 'Taken by hand',
   scheduled: 'Scheduled',
   pre_restore: 'Before a restore',
   pre_reset: 'Before a reset',
 }
 
 export function BackupsPanel({ role }: { role: AdminRole }) {
-  const canCreate = roleHas(role, 'backup.create')
-  const canRestore = roleHas(role, 'backup.restore')
   const { run } = useElevation()
+  const confirm = useConfirm()
+  const loaded = useControlData(() => controlApi.backups())
+  const [taking, setTaking] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [restored, setRestored] = useState<string | null>(null)
 
-  const { data, error, loading, reload } = useControlData(() => controlApi.backups())
-  const [label, setLabel] = useState('')
-  const [note, setNote] = useState('')
-  const [creating, setCreating] = useState(false)
-  const [notice, setNotice] = useState<string | null>(null)
-  const [actionError, setActionError] = useState<string | null>(null)
-  const [confirm, setConfirm] = useState<ConfirmOptions | null>(null)
-  const [restoring, setRestoring] = useState<BackupRecord | null>(null)
-
-  const backups = data?.backups ?? []
+  const backups = loaded.data?.backups ?? []
   const newest = backups[0] ?? null
-  const newestAge = newest ? Math.round((Date.now() - Date.parse(newest.created_at)) / 1000) : null
-  const stale = newestAge === null || newestAge > 86_400
-
-  const create = useCallback(async () => {
-    setActionError(null)
-    setCreating(true)
-    const outcome = await run({ permission: 'backup.create' }, () =>
-      controlApi.createBackup(label.trim() || 'manual', note.trim()),
-    )
-    setCreating(false)
-    if (outcome.status === 'failed') {
-      setActionError(outcome.error)
-      return
-    }
-    if (outcome.status === 'cancelled') return
-    setNotice(
-      `Created ${outcome.value.backup.label} (${formatBytes(outcome.value.backup.size_bytes)}).` +
-        (outcome.value.pruned > 0 ? ` Pruned ${outcome.value.pruned} older archive(s) per the retention policy.` : ''),
-    )
-    setLabel('')
-    setNote('')
-    reload()
-  }, [run, label, note, reload])
-
-  const restore = useCallback(
-    async (backup: BackupRecord) => {
-      setActionError(null)
-      // Dismiss the confirmation before starting the work, so an elevation dialog
-      // never opens on top of another one.
-      setConfirm(null)
-      setRestoring(null)
-      const outcome = await run(
-        {
-          permission: 'backup.restore',
-          twoPerson: {
-            permission: 'backup.restore',
-            action: 'backup.restore',
-            resource: `backup:${backup.id}`,
-            payloadSummary: `Restore the database from "${backup.label}" taken ${formatInstant(backup.created_at)} (${formatBytes(backup.size_bytes)}). Everything recorded after that moment will be discarded.`,
-            justification: '',
-          },
-        },
-        (approvalToken) => controlApi.restoreBackup(backup.id, approvalToken),
-      )
-      if (outcome.status === 'failed') {
-        setActionError(outcome.error)
-        return
-      }
-      if (outcome.status === 'cancelled') return
-      setNotice(
-        `Database replaced with "${backup.label}". A safety snapshot (#${outcome.value.safetyBackupId}) was taken first. Reload to see the restored state.`,
-      )
-      reload()
-    },
-    [run, reload],
+  const stale = !newest || Date.now() - Date.parse(newest.created_at) > 86_400_000
+  const take = roleHas(role, 'backup.create') && (
+    <Button variant="primary" icon="archive" onClick={() => setTaking(true)}>Take a backup</Button>
   )
 
-  const columns: Column<BackupRecord>[] = [
-    {
-      key: 'created_at',
-      header: 'Taken',
-      width: '190px',
-      render: (backup) => (
-        <div className="cell-stack">
-          <span className="data">{formatInstant(backup.created_at).slice(5)}</span>
-          <span className="cell-secondary">{formatAge(backup.created_at)}</span>
-        </div>
+  const restore = async (backup: BackupRecord) => {
+    const answer = await confirm({
+      title: `Restore “${backup.label}”?`,
+      confirmLabel: 'Restore backup',
+      tone: 'danger',
+      requireTyped: String(backup.id),
+      body: (
+        <>
+          <p>This server goes back to how it was on <strong>{formatInstant(backup.created_at)}</strong>.</p>
+          <p>Everything since then is lost: votes, elections, voter list changes, admin accounts and their audit entries. The current data is backed up first.</p>
+        </>
       ),
-    },
+      footnote: 'A second admin has to approve this.',
+    })
+    if (!answer) return
+    setError(null)
+    const outcome = await run(
+      {
+        permission: 'backup.restore',
+        twoPerson: {
+          permission: 'backup.restore',
+          action: 'backup.restore',
+          resource: `backup:${backup.id}`,
+          payloadSummary: `Restore “${backup.label}”, taken ${formatInstant(backup.created_at)} (${formatBytes(backup.size_bytes)}). Everything recorded after that is lost.`,
+          justification: '',
+        },
+      },
+      (approvalToken) => controlApi.restoreBackup(backup.id, approvalToken),
+    )
+    if (outcome.status === 'failed') setError(outcome.error)
+    if (outcome.status !== 'done') return
+    setRestored(`“${backup.label}” is now live. The data it replaced was saved as backup ${outcome.value.safetyBackupId}.`)
+    loaded.reload()
+  }
+
+  const columns: Column<BackupRecord>[] = [
+    { key: 'id', header: 'No.', align: 'right', width: '64px' },
     {
       key: 'label',
-      header: 'Archive',
+      header: 'Backup',
       render: (backup) => (
-        <div className="cell-stack">
-          <span className="cell-primary">{backup.label}</span>
-          <span className="cell-secondary data">{backup.filename}</span>
-        </div>
-      ),
-    },
-    {
-      key: 'kind',
-      header: 'Kind',
-      render: (backup) => <span className="pill">{KIND_LABELS[backup.kind] ?? backup.kind}</span>,
-    },
-    { key: 'size_bytes', header: 'Size', align: 'right', render: (backup) => formatBytes(backup.size_bytes) },
-    {
-      key: 'contents',
-      header: 'Contains',
-      secondary: true,
-      sortable: false,
-      value: () => '',
-      render: (backup) => (
-        <span className="cell-secondary">
-          {backup.election_count} elections &middot; {backup.vote_count} ballots &middot; {backup.admin_count} admins
+        <span className="cell-lines">
+          <strong>{backup.label}</strong>
+          <span className="muted">{backup.note || backup.filename}</span>
         </span>
       ),
     },
-    { key: 'created_by_label', header: 'By', secondary: true },
     {
-      key: 'note',
-      header: 'Note',
-      secondary: true,
-      render: (backup) => <span className="cell-secondary">{backup.note || '—'}</span>,
+      key: 'created_at',
+      header: 'Taken',
+      render: (backup) => (
+        <span className="cell-lines">
+          <span className="num">{formatInstant(backup.created_at)}</span>
+          <span className="muted">{backup.created_by_label || 'The server'}</span>
+        </span>
+      ),
     },
-    {
-      key: 'actions',
-      header: 'Actions',
-      sortable: false,
-      value: () => '',
-      render: (backup) =>
-        canRestore ? (
-          <button
-            type="button"
-            className="link-button link-danger"
-            onClick={() => {
-              setRestoring(backup)
-              setConfirm({
-                title: `Restore from "${backup.label}"?`,
-                confirmLabel: 'Restore this backup',
-                tone: 'danger',
-                requireTyped: String(backup.id),
-                body: (
-                  <>
-                    <p>
-                      The live database will be replaced with the archive taken{' '}
-                      <strong>{formatInstant(backup.created_at)}</strong>. Everything recorded since then is discarded.
-                    </p>
-                    <p>
-                      <strong>What is lost:</strong> elections created after that point, all ballots cast since, any
-                      voter roll changes, administrator accounts added since, and the audit trail entries for all of it.
-                    </p>
-                    <p>
-                      The current database is snapshotted automatically before the overwrite, so this is recoverable if
-                      the archive turns out to be the wrong one.
-                    </p>
-                  </>
-                ),
-                footnote:
-                  'Restoring requires a second administrator to approve it, and the archive is checksum-verified first. Both decisions are recorded permanently.',
-              })
-            }}
-          >
-            Restore
-          </button>
-        ) : (
-          <span className="cell-secondary">view only</span>
-        ),
-    },
+    { key: 'kind', header: 'Why', secondary: true, render: (backup) => <Badge>{KIND_LABELS[backup.kind] ?? backup.kind}</Badge> },
+    { key: 'vote_count', header: 'Holds', secondary: true, render: (backup) => `${plural(backup.election_count, 'election')}, ${plural(backup.vote_count, 'vote')}` },
+    { key: 'size_bytes', header: 'Size', align: 'right', render: (backup) => formatBytes(backup.size_bytes) },
   ]
 
   return (
-    <div className="control-body">
-      <SectionHeader
-        eyebrow="Admin workspace"
-        title="Backups"
-        description="A byte-for-byte copy of the database, including ballots, rolls, accounts and the audit trail. Archives are held inside the Git-ignored data directory."
-        actions={
-          canCreate ? (
-            <button type="button" className="btn-primary-inline" disabled={creating} onClick={() => void create()}>
-              {creating ? 'Creating…' : 'Create backup now'}
-            </button>
-          ) : (
-            <span className="cell-secondary">Your role cannot create archives.</span>
-          )
-        }
-      />
-
-      {notice && <Alert tone="success">{notice}</Alert>}
-      {actionError && <Alert tone="error">{actionError}</Alert>}
-      {error && <Alert tone="error">{error}</Alert>}
-
-      <div className="kpi-row">
-        <div className={`kpi${stale ? ' kpi-warn' : ' kpi-ok'}`}>
-          <span className="kpi-label">Newest archive</span>
-          <span className="kpi-value">{newest ? formatAge(newest.created_at) : 'none'}</span>
-          <span className="kpi-sub">{stale ? 'older than 24 hours' : 'current'}</span>
-        </div>
-        <div className="kpi">
-          <span className="kpi-label">Archives held</span>
-          <span className="kpi-value">{backups.length}</span>
-          <span className="kpi-sub">per the retention setting</span>
-        </div>
-        <div className="kpi">
-          <span className="kpi-label">Total on disk</span>
-          <span className="kpi-value">{formatBytes(data?.total_size_bytes ?? 0)}</span>
-          <span className="kpi-sub">excluding the live database</span>
-        </div>
-        <div className="kpi">
-          <span className="kpi-label">Newest contains</span>
-          <span className="kpi-value">{newest?.vote_count ?? 0}</span>
-          <span className="kpi-sub">ballots at the time</span>
-        </div>
-      </div>
-
-      {stale && (
-        <Alert tone="warn">
-          {newest
-            ? 'The newest archive is more than a day old. Anything that happens in the meantime is not recoverable.'
-            : 'No backup has ever been taken. Nothing on this server can be recovered if it is lost.'}
-        </Alert>
+    <>
+      <PageHead title="Backups" description="Full copies of this server’s data, including votes, voter lists and accounts." actions={take} />
+      {restored && (
+        <Notice tone="open" title="Backup restored" action={<Button size="sm" onClick={() => window.location.reload()}>Reload</Button>}>{restored}</Notice>
       )}
-
-      {canCreate && (
-        <ControlCard eyebrow="New archive" title="Take an archive" description="Useful before a risky change: a large roll import, a rules change, or anything else you would want to undo.">
-          <div className="inline-form">
-            <div className="form-group">
-              <label htmlFor="backup-label">Label</label>
-              <input
-                id="backup-label"
-                value={label}
-                onChange={(event) => setLabel(event.target.value)}
-                placeholder="before-roll-import"
-                maxLength={80}
-              />
-            </div>
-            <div className="form-group">
-              <label htmlFor="backup-note">Note</label>
-              <input
-                id="backup-note"
-                value={note}
-                onChange={(event) => setNote(event.target.value)}
-                placeholder="Why this archive was taken"
-                maxLength={500}
-              />
-            </div>
-            <button type="button" className="btn-primary-inline" disabled={creating} onClick={() => void create()}>
-              {creating ? 'Creating…' : 'Create'}
-            </button>
-          </div>
-        </ControlCard>
+      {error && <Notice tone="stop">{error}</Notice>}
+      <LoadState loaded={loaded} label="Loading backups…" />
+      {loaded.data && (
+        <>
+          <Stats>
+            <Stat label="Newest" value={newest ? formatAge(newest.created_at) : 'None'} tone={stale ? 'soon' : undefined} sub={stale ? 'More than a day without one' : 'Up to date'} />
+            <Stat label="Kept" value={backups.length} sub="The limit is in Settings" />
+            <Stat label="Space used" value={formatBytes(loaded.data.total_size_bytes)} />
+          </Stats>
+          {stale && (
+            <Notice tone="soon">
+              {newest ? 'Anything that happened since the newest backup would be lost in a failure.' : 'Nothing on this server could be recovered after a failure.'}
+            </Notice>
+          )}
+          <Sheet flush title="All backups" description={`Stored in ${loaded.data.directory}. They hold voters’ personal details, so keep that folder private.`}>
+            <DataTable
+              columns={columns}
+              rows={backups}
+              rowKey={(row) => row.id}
+              rowLabel={(row) => row.label}
+              caption="Backups"
+              searchPlaceholder="Search backups"
+              searchKeys={['label', 'filename', 'created_by_label', 'note']}
+              emptyTitle="No backups yet"
+              emptyBody={<p>Take one before you import voters or change a lot at once.</p>}
+              filters={[
+                {
+                  key: 'kind',
+                  label: 'Why',
+                  match: (row, value) => row.kind === value,
+                  options: Object.entries(KIND_LABELS).map(([value, label]) => ({ value, label })),
+                },
+              ]}
+              rowActions={
+                roleHas(role, 'backup.restore')
+                  ? (backup) => (
+                      <RowMenu
+                        label={`Actions for ${backup.label}`}
+                        items={[{ label: 'Restore', detail: 'Needs a second admin', icon: 'undo', tone: 'danger', onSelect: () => void restore(backup) }]}
+                      />
+                    )
+                  : undefined
+              }
+            />
+          </Sheet>
+        </>
       )}
-
-      <ControlCard
-        eyebrow="Stored"
-        title="Archives"
-        description={data?.directory ? `Held in ${data.directory}` : undefined}
-      >
-        {loading && !data ? (
-          <p className="control-loading">Loading archives…</p>
-        ) : backups.length === 0 ? (
-          <EmptyState title="No archives yet" icon="archive">
-            <p>
-              Take one before making a significant change. Archives contain voter personal data, so they are stored
-              outside version control and never committed.
-            </p>
-          </EmptyState>
-        ) : (
-          <DataTable
-            columns={columns}
-            rows={backups}
-            rowKey={(row) => row.id}
-            searchPlaceholder="Search by label, file, author or note…"
-            searchKeys={['label', 'filename', 'created_by_label', 'note']}
-            filters={[
-              {
-                key: 'kind',
-                label: 'Kind',
-                match: (row: BackupRecord, value: string) => row.kind === value,
-                options: Object.entries(KIND_LABELS).map(([value, label]) => ({ value, label })),
-              },
-            ]}
-            pageSize={25}
-            dense
-            caption="Database archives"
-          />
-        )}
-      </ControlCard>
-
-      {confirm && (
-        <ConfirmDialog
-          options={confirm}
-          onCancel={() => {
-            setConfirm(null)
-            setRestoring(null)
-          }}
-          onConfirm={() => {
-            if (restoring) void restore(restoring)
+      {taking && (
+        <TakeBackup
+          onClose={() => setTaking(false)}
+          onTaken={() => {
+            setTaking(false)
+            loaded.reload()
           }}
         />
       )}
-    </div>
+    </>
+  )
+}
+
+function TakeBackup({ onClose, onTaken }: { onClose: () => void; onTaken: () => void }) {
+  const { run } = useElevation()
+  const [label, setLabel] = useState('')
+  const [note, setNote] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault()
+    setBusy(true)
+    setError(null)
+    const outcome = await run({ permission: 'backup.create' }, () => controlApi.createBackup(label.trim() || 'manual', note.trim()))
+    setBusy(false)
+    if (outcome.status === 'failed') setError(outcome.error)
+    if (outcome.status !== 'done') return
+    const { backup, pruned } = outcome.value
+    toast.success(`Backup taken (${formatBytes(backup.size_bytes)})`, pruned > 0 ? `${plural(pruned, 'old backup')} deleted to stay within the limit` : undefined)
+    onTaken()
+  }
+
+  return (
+    <Dialog
+      title="Take a backup"
+      onClose={onClose}
+      footer={
+        <>
+          <DialogClose>Cancel</DialogClose>
+          <Button type="submit" form="backup-form" variant="primary" loading={busy}>{busy ? 'Backing up…' : 'Take backup'}</Button>
+        </>
+      }
+    >
+      <form id="backup-form" className="form" onSubmit={submit}>
+        {error && <Notice tone="stop">{error}</Notice>}
+        <Field label="Name" optional>
+          <TextInput value={label} onChange={(event) => setLabel(event.target.value)} maxLength={80} placeholder="Before importing voters" autoFocus />
+        </Field>
+        <Field label="Note" optional>
+          <TextArea rows={2} value={note} onChange={(event) => setNote(event.target.value)} maxLength={500} />
+        </Field>
+      </form>
+    </Dialog>
   )
 }

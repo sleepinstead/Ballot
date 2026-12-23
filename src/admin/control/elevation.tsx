@@ -24,7 +24,7 @@ import { createContext, useCallback, useContext, useMemo, useRef, useState, type
 import { authApi, controlApi, type TwoPersonRequest } from '../../lib/api'
 import { elevationFor, type Permission } from '../../lib/rbac'
 import type { ActionResult } from '../../lib/types'
-import { Alert, Field, Modal } from '../../ui/primitives'
+import { Button, Dialog, DialogClose, Field, Notice, PasswordInput, TextArea, TextInput } from '../../ui/kit'
 
 /** What the caller wants to do, and what the server said it needs first. */
 export type ElevationSpec = {
@@ -198,45 +198,50 @@ function CredentialDialog({
   }
 
   return (
-    <Modal
-      title={isReauth ? 'Confirm it is you' : 'Enter your verification code'}
+    <Dialog
+      title={isReauth ? 'Confirm it’s you' : 'Enter your sign-in code'}
+      description={job.reason}
       onClose={onCancel}
       footer={
         <>
-          <button type="button" className="btn-cancel" onClick={onCancel}>
-            Cancel
-          </button>
-          <button type="submit" form="elevation-form" className="btn-confirm" disabled={busy}>
-            {busy ? 'Verifying…' : 'Authorise'}
-          </button>
+          <DialogClose>Cancel</DialogClose>
+          <Button type="submit" form="elevation-form" variant="primary" loading={busy}>
+            {busy ? 'Checking…' : 'Continue'}
+          </Button>
         </>
       }
     >
-      <form id="elevation-form" onSubmit={submit}>
-        <ElevationReason permission={job.spec.permission} reason={job.reason} step={job.step} />
-        {error && <Alert tone="error">{error}</Alert>}
+      <form id="elevation-form" className="form" onSubmit={submit}>
         <Field
           label={isReauth ? 'Your password' : 'Authenticator or recovery code'}
-          htmlFor="elevation-secret"
+          error={error}
           hint={
             isReauth
-              ? 'A successful check stays valid for five minutes, so a group of related actions does not each ask again.'
-              : 'A six digit code from your authenticator, or one unused recovery code.'
+              ? 'You won’t be asked again for five minutes.'
+              : 'The six-digit code from your authenticator, or an unused recovery code.'
           }
         >
-          <input
-            id="elevation-secret"
-            type="password"
-            autoFocus
-            autoComplete={isReauth ? 'current-password' : 'one-time-code'}
-            inputMode={isReauth ? 'text' : 'numeric'}
-            value={secret}
-            onChange={(event) => setSecret(event.target.value)}
-            required
-          />
+          {isReauth ? (
+            <PasswordInput
+              autoFocus
+              autoComplete="current-password"
+              value={secret}
+              onChange={(event) => setSecret(event.target.value)}
+              required
+            />
+          ) : (
+            <TextInput
+              autoFocus
+              autoComplete="one-time-code"
+              inputMode="numeric"
+              value={secret}
+              onChange={(event) => setSecret(event.target.value)}
+              required
+            />
+          )}
         </Field>
       </form>
-    </Modal>
+    </Dialog>
   )
 }
 
@@ -316,69 +321,55 @@ function TwoPersonDialog({
 
   if (job.approvalId !== null) {
     return (
-      <Modal
-        title="Waiting for a second administrator"
+      <Dialog
+        title="Waiting for a second admin"
         onClose={onCancel}
         footer={
           <>
-            <button type="button" className="btn-cancel" onClick={onCancel}>
-              Close
-            </button>
-            <button type="button" className="btn-confirm" disabled={checking} onClick={() => void check()}>
+            <DialogClose>Close</DialogClose>
+            <Button variant="primary" loading={checking} onClick={() => void check()}>
               {checking ? 'Checking…' : 'Check for approval'}
-            </button>
+            </Button>
           </>
         }
       >
-        <div className="approval-waiting">
-          <span className="approval-waiting-spinner" aria-hidden="true" />
-          <div>
-            <p className="approval-waiting-title">Request #{job.approvalId} is pending</p>
-            <p className="approval-waiting-detail">
-              A different administrator must approve it. You cannot approve your own request. The request expires 30
-              minutes after it was raised.
-            </p>
-          </div>
+        <div className="signatures" aria-hidden="true">
+          <span data-signed>You</span>
+          <span>Second admin</span>
         </div>
-        {error && <Alert tone="error">{error}</Alert>}
-        <p className="preview-footnote">
-          Another signed-in administrator can find it under <strong>Security &rarr; Approvals</strong>.
+        <p>
+          <strong>Request {job.approvalId} is pending.</strong> A different admin has to approve it, and the request
+          expires 30 minutes after it was sent. They&rsquo;ll find it in Security, under Approvals.
         </p>
-      </Modal>
+        {error && <Notice tone="stop">{error}</Notice>}
+      </Dialog>
     )
   }
 
   return (
-    <Modal
-      title="A second administrator must approve this"
+    <Dialog
+      title="A second admin has to approve this"
+      description={job.reason}
       onClose={onCancel}
       footer={
         <>
-          <button type="button" className="btn-cancel" onClick={onCancel}>
-            Cancel
-          </button>
-          <button type="submit" form="approval-form" className="btn-confirm" disabled={busy}>
+          <DialogClose>Cancel</DialogClose>
+          <Button type="submit" form="approval-form" variant="primary" loading={busy}>
             {busy ? 'Sending…' : 'Request approval'}
-          </button>
+          </Button>
         </>
       }
     >
-      <form id="approval-form" onSubmit={submit}>
-        <ElevationReason permission={job.spec.permission} reason={job.reason} step="two_person" />
+      <form id="approval-form" className="form" onSubmit={submit}>
         {request?.payloadSummary && (
-          <div className="approval-summary">
-            <span className="preview-meta-label">Requested action</span>
-            <p>{request.payloadSummary}</p>
-          </div>
+          <Notice title="What they’ll be approving">{request.payloadSummary}</Notice>
         )}
-        {error && <Alert tone="error">{error}</Alert>}
         <Field
-          label="Justification"
-          htmlFor="approval-justification"
-          hint="Recorded permanently in the audit trail and shown to the approver."
+          label="Why is this needed?"
+          error={error}
+          hint="The approver reads this, and it stays in the audit log."
         >
-          <textarea
-            id="approval-justification"
+          <TextArea
             rows={3}
             autoFocus
             value={justification}
@@ -388,19 +379,6 @@ function TwoPersonDialog({
           />
         </Field>
       </form>
-    </Modal>
-  )
-}
-
-/** Shared explanation of what is about to happen and what authorises it. */
-function ElevationReason({ permission, reason, step }: { permission: Permission; reason: string; step: string }) {
-  return (
-    <div className="elevation-reason">
-      <p className="elevation-reason-text">{reason}</p>
-      <p className="elevation-reason-meta">
-        Requires <code>{permission}</code>
-        {step === 'two_person' ? ' · two-person control' : ''}
-      </p>
-    </div>
+    </Dialog>
   )
 }

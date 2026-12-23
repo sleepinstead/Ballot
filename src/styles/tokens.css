@@ -1,0 +1,143 @@
+/*
+ * Ballot design tokens.
+ *
+ * The product is a polling station, so its materials are paper and ink. Most of
+ * the interface is quiet: a cool ground, white sheets, violet-black ink and the
+ * indelible violet of election ink as the one action colour. The colour comes
+ * from the ballots. Every election is printed on its own paper, the way real
+ * polling stations tell two ballots apart, and keeps that paper from the voter's
+ * first screen to the officer's audit log.
+ *
+ * One declaration per token. light-dark() picks the side from `color-scheme`,
+ * which follows the system unless the reader has chosen a theme.
+ */
+:root {
+  color-scheme: light dark;
+
+  /* Type. One family; headings use its expanded width, like a printed form. */
+  --font: 'Archivo', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --wide: 112%;
+  --t-xs: 12px;
+  --t-sm: 13px;
+  --t-base: 14.5px;
+  --t-md: 16px;
+  --t-lg: 19px;
+  --t-xl: 24px;
+  --t-2xl: 32px;
+  --t-3xl: clamp(34px, 3.4vw, 52px);
+  --t-hero: clamp(42px, 5.7vw, 104px);
+
+  /* Space. A 4px step. */
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 20px;
+  --s-6: 24px;
+  --s-8: 32px;
+  --s-10: 40px;
+  --s-12: 48px;
+  --s-16: 64px;
+  --s-20: 80px;
+  --gutter: clamp(16px, 2.2vw, 40px);
+  --gap: clamp(12px, 1.1vw, 20px);
+
+  /* Shape. Square-cut like card stock; the corner only takes the sharpness off. */
+  --r-1: 3px;
+  --r-2: 5px;
+  --r-3: 8px;
+
+  /* Control heights. */
+  --h-sm: 32px;
+  --h-md: 40px;
+  --h-lg: 52px;
+
+  /* Ground and sheets. */
+  --ground: light-dark(#eceef3, #0c0a16);
+  --ground-2: light-dark(#e2e5ec, #131022);
+  --sheet: light-dark(#ffffff, #191626);
+  --sheet-2: light-dark(#f6f7fa, #211d32);
+  --sheet-3: light-dark(#eef0f5, #2a2540);
+  --pop: light-dark(#ffffff, #221e35);
+
+  /* Ink. */
+  --ink: light-dark(#16132a, #f3f1fb);
+  --ink-2: light-dark(#3d3a52, #cbc7de);
+  --muted: light-dark(#5c596f, #a39eba);
+  --faint: light-dark(#716e84, #8e89a6);
+  --line: light-dark(rgb(22 19 42 / 0.1), rgb(243 241 251 / 0.11));
+  --line-2: light-dark(rgb(22 19 42 / 0.2), rgb(243 241 251 / 0.2));
+  --field-line: light-dark(#8a879b, #75708e);
+  --wash: light-dark(rgb(22 19 42 / 0.05), rgb(243 241 251 / 0.07));
+  --wash-2: light-dark(rgb(22 19 42 / 0.09), rgb(243 241 251 / 0.12));
+
+  /* Election ink, the action colour. */
+  --mark: light-dark(#4b27d1, #a38fff);
+  --mark-hover: light-dark(#3d1db8, #b6a6ff);
+  --mark-ink: light-dark(#ffffff, #130a35);
+  --mark-text: light-dark(#4322c4, #b8a9ff);
+  --mark-soft: light-dark(#edeafd, #2a2250);
+  --mark-line: light-dark(#b4a3f4, #5a46b0);
+
+  /* The dark card: ink in the light theme, a raised violet-black in the dark. */
+  --slab: light-dark(#16132a, #241e3d);
+  --slab-2: light-dark(#262240, #322a54);
+  --slab-ink: #f4f2fb;
+  --slab-muted: #b3aecb;
+  --slab-line: rgb(244 242 251 / 0.16);
+
+  /* Status. Always paired with a word. */
+  --open: light-dark(#0b7a4b, #5fd39c);
+  --open-soft: light-dark(#def3e8, #12352a);
+  --soon: light-dark(#855400, #f0bf62);
+  --soon-soft: light-dark(#fbefd3, #3a2c12);
+  --hold: light-dark(#ad470a, #ff9f66);
+  --hold-soft: light-dark(#fce9dc, #41230f);
+  --stop: light-dark(#b42318, #ff8f86);
+  --stop-soft: light-dark(#fde9e7, #431a19);
+  --stop-solid: light-dark(#b42318, #cb3a30);
+  --idle: light-dark(#5c596e, #aaa6bf);
+  --idle-soft: light-dark(#e9e9ef, #2b273f);
+
+  /* Ballot papers. Ink on paper is dark in both themes, because paper is paper. */
+  --paper-ink: #16132a;
+  --paper-muted: rgb(22 19 42 / 0.72);
+  --paper-line: rgb(22 19 42 / 0.2);
+  --buff: light-dark(#f7dc86, #e6c969);
+  --sky: light-dark(#b9dbf5, #9cc5e6);
+  --rose: light-dark(#f8c4cc, #e8a6b1);
+  --mint: light-dark(#bce6cc, #98cfae);
+  --lilac: light-dark(#d6cbf8, #bdaeea);
+  --peach: light-dark(#fbcfa8, #eeb688);
+
+  /* Depth. */
+  --lift-1: 0 1px 2px light-dark(rgb(22 19 42 / 0.07), rgb(0 0 0 / 0.4));
+  --lift-2:
+    0 1px 2px light-dark(rgb(22 19 42 / 0.08), rgb(0 0 0 / 0.5)),
+    0 10px 24px -8px light-dark(rgb(22 19 42 / 0.2), rgb(0 0 0 / 0.6));
+  --lift-3:
+    0 2px 4px light-dark(rgb(22 19 42 / 0.08), rgb(0 0 0 / 0.5)),
+    0 28px 60px -16px light-dark(rgb(22 19 42 / 0.35), rgb(0 0 0 / 0.75));
+
+  /* Motion. --ease is a transition shorthand (time and curve); --out is a curve. */
+  --ease: 0.18s cubic-bezier(0.2, 0, 0.2, 1);
+  --out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  --topbar-h: 64px;
+  --side-w: 256px;
+}
+
+:root[data-theme='light'] { color-scheme: light; }
+:root[data-theme='dark'] { color-scheme: dark; }
+
+/* Which paper an election is printed on. Set with `data-paper`. */
+[data-paper='buff'] { --paper: var(--buff); }
+[data-paper='sky'] { --paper: var(--sky); }
+[data-paper='rose'] { --paper: var(--rose); }
+[data-paper='mint'] { --paper: var(--mint); }
+[data-paper='lilac'] { --paper: var(--lilac); }
+[data-paper='peach'] { --paper: var(--peach); }
+
+@media (max-width: 720px) {
+  :root { --topbar-h: 58px; --t-base: 15px; }
+}

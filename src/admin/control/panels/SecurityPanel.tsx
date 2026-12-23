@@ -1,863 +1,649 @@
 /**
- * Security.
+ * Security: alerts, who is signed in, what is waiting for a second admin, and the
+ * accounts themselves.
  *
- * Sign-in activity, privilege decisions, active sessions, and the two-person
- * approval queue. These are the things an operator looks at when something looks
- * wrong, so the screen leads with the counters that indicate trouble and keeps
- * the raw log one filter away.
- *
- * Acknowledging an alert is deliberately separate from resolving it: it records
- * that a human saw the event, which is what stops the same line being the newest
- * thing on the dashboard forever. The event itself is never deleted.
+ * Acknowledging an alert records that someone saw it. The alert is kept. Each tab
+ * is fetched the first time it is opened, because API requests are rate limited.
  */
 
-import { useCallback, useMemo, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { controlApi, type SecurityQueryResult } from '../../../lib/api'
-import { ROLE_LABELS, roleHas, type AdminRole } from '../../../lib/rbac'
-import type { AdminAccount, AdminSessionSummary, ApprovalRequest, SecurityEvent } from '../../../lib/adminTypes'
-import { Alert, EmptyState, Modal } from '../../../ui/primitives'
-import { Icon } from '../../../ui/Icon'
-import { ConfirmDialog, type ConfirmOptions } from '../ConfirmDialog'
+import type { AdminAccount, AdminSessionSummary, ApprovalRequest, SecurityEvent, SecurityEventSeverity } from '../../../lib/adminTypes'
+import { ADMIN_ROLES, ROLE_DESCRIPTIONS, ROLE_LABELS, roleHas, type AdminRole } from '../../../lib/rbac'
+import type { ActionResult } from '../../../lib/types'
+import {
+  Badge, Button, Dialog, DialogClose, Empty, Field, FieldRow, Notice, PageHead, PasswordInput, RowMenu, Select, Sheet, Stat, Stats,
+  Tabs, TextArea, TextInput, toast, type Tone,
+} from '../../../ui/kit'
+import type { AlertCounts } from '../../AdminApp'
+import { useConfirm } from '../ConfirmDialog'
 import { DataTable, type Column } from '../DataTable'
 import { useElevation } from '../elevation'
-import { ControlCard, SectionHeader, formatAge, formatInstant, useControlData } from '../shared'
+import { Denied, LoadState, formatAge, formatInstant, plural, useControlData, type Loaded } from '../shared'
 
-const SEVERITY_LABELS: Record<string, string> = {
-  info: 'Info',
-  notice: 'Notice',
-  warning: 'Warning',
-  critical: 'Critical',
+type Tab = 'alerts' | 'sessions' | 'approvals' | 'accounts'
+
+const SEVERITY: Record<SecurityEventSeverity, { label: string; tone: Tone }> = {
+  critical: { label: 'Critical', tone: 'stop' },
+  warning: { label: 'Warning', tone: 'hold' },
+  notice: { label: 'Notice', tone: 'neutral' },
+  info: { label: 'Info', tone: 'neutral' },
 }
 
 const KIND_LABELS: Record<string, string> = {
-  login_success: 'Sign-in succeeded',
-  login_failure: 'Sign-in failed',
+  login_success: 'Signed in',
+  login_failure: 'Failed sign-in',
   account_locked: 'Account locked',
   account_unlocked: 'Account unlocked',
-  logout: 'Sign-out',
-  session_revoked: 'Session revoked',
-  mfa_enabled: 'Second factor enabled',
-  mfa_disabled: 'Second factor removed',
-  mfa_failed: 'Second factor failed',
+  logout: 'Signed out',
+  session_revoked: 'Session ended by an admin',
+  mfa_enabled: 'Two-step sign-in turned on',
+  mfa_disabled: 'Two-step sign-in turned off',
+  mfa_failed: 'Wrong sign-in code',
   mfa_recovery_used: 'Recovery code used',
   password_changed: 'Password changed',
-  rate_limited: 'Rate limited',
-  permission_denied: 'Permission denied',
-  elevation_required: 'Extra verification demanded',
-  backup_created: 'Backup created',
-  backup_restored: 'Database restored',
-  system_reset: 'System reset',
-  admin_created: 'Administrator created',
+  rate_limited: 'Too many requests',
+  permission_denied: 'Action refused',
+  elevation_required: 'Extra check asked for',
+  backup_created: 'Backup taken',
+  backup_restored: 'Backup restored',
+  system_reset: 'Server reset',
+  admin_created: 'Admin added',
   admin_role_changed: 'Role changed',
   admin_disabled: 'Account disabled',
-  origin_rejected: 'Foreign request rejected',
-  // Voter-side events. Recorded here rather than only in the audit trail because a
-  // failed verification or a replayed credential is an operator's business.
-  voter_verified: 'Voter verified',
-  voter_verification_failed: 'Voter verification failed',
-  voter_verification_new_address: 'Voter used a new contact address',
-  voter_session_replayed: 'Voter session replayed',
-  ballot_credential_rejected: 'Voting credential rejected',
+  origin_rejected: 'Request from another site refused',
+  voter_verified: 'Voter confirmed',
+  voter_verification_failed: 'Voter not confirmed',
+  voter_verification_new_address: 'Voter on a new address',
+  voter_session_replayed: 'Old voter session reused',
+  ballot_credential_rejected: 'Voting pass refused',
   ballot_cast: 'Ballot recorded',
   voter_signed_out: 'Voter signed out',
 }
 
-export function SecurityPanel({ role, adminId }: { role: AdminRole; adminId: number }) {
+const isLocked = (admin: AdminAccount) => admin.locked_until !== null && Date.parse(admin.locked_until) > Date.now()
+
+export function SecurityPanel({ role, adminId, onAlertCounts }: { role: AdminRole; adminId: number; onAlertCounts: (counts: AlertCounts) => void }) {
   const canRead = roleHas(role, 'security.read')
-  const canManage = roleHas(role, 'security.manage')
-  const { run } = useElevation()
+  const [tab, setTab] = useState<Tab>('alerts')
+  const [visited, setVisited] = useState<Tab[]>(['alerts'])
+  const when = <T,>(name: Tab, load: () => Promise<ActionResult<T>>) => async (): Promise<ActionResult<T | null>> =>
+    canRead && visited.includes(name) ? load() : { ok: true, value: null }
 
-  const [tab, setTab] = useState<'events' | 'sessions' | 'approvals' | 'accounts'>('events')
-  const [notice, setNotice] = useState<string | null>(null)
-  const [actionError, setActionError] = useState<string | null>(null)
-  const [confirm, setConfirm] = useState<ConfirmOptions | null>(null)
-  const [revoking, setRevoking] = useState<AdminAccount | null>(null)
+  const alerts = useControlData<SecurityQueryResult | null>(when('alerts', () => controlApi.security({ limit: 200 })), [visited.includes('alerts')])
+  const sessions = useControlData<{ sessions: AdminSessionSummary[] } | null>(when('sessions', () => controlApi.sessions()), [visited.includes('sessions')])
+  const approvals = useControlData<{ approvals: ApprovalRequest[] } | null>(when('approvals', () => controlApi.approvals('pending')), [visited.includes('approvals')])
+  const accounts = useControlData<{ admins: AdminAccount[] } | null>(when('accounts', () => controlApi.accounts()), [visited.includes('accounts')])
+  const unseen = alerts.data ? alerts.data.summary.unacknowledged_critical + alerts.data.summary.unacknowledged_warning : undefined
+  useEffect(() => {
+    if (unseen !== undefined) onAlertCounts({ security: unseen })
+  }, [unseen, onAlertCounts])
+  const byTab = { alerts, sessions, approvals, accounts }
 
-  /**
-   * Each tab's data is fetched the first time that tab is opened, not up front.
-   *
-   * This screen has four independent reads, and the API budget is a shared,
-   * deliberately finite resource. Eagerly loading tabs nobody opens would spend
-   * that budget on data that is thrown away.
-   */
-  const [visited, setVisited] = useState<Record<string, boolean>>({ events: true })
-  const events = useControlData<SecurityQueryResult>(() => controlApi.security({ limit: 50 }), [visited.events])
-  const sessions = useControlData<{ sessions: AdminSessionSummary[] }>(() => controlApi.sessions(), [visited.sessions])
-  const approvals = useControlData<{ approvals: ApprovalRequest[] }>(() => controlApi.approvals('pending'), [visited.approvals])
-  const accounts = useControlData<{ admins: AdminAccount[] }>(() => controlApi.accounts(), [visited.accounts])
+  if (!canRead) return <Denied what="Security" />
 
-  const openTab = (next: typeof tab) => {
-    setTab(next)
-    if (!visited[next]) setVisited((current) => ({ ...current, [next]: true }))
-  }
-
-  const acknowledge = useCallback(
-    async (event: SecurityEvent) => {
-      setActionError(null)
-      const result = await controlApi.acknowledgeSecurityEvent(event.id)
-      if (!result.ok) {
-        setActionError(result.error)
-        return
-      }
-      setNotice(`Acknowledged: ${event.summary}`)
-      events.reload()
-    },
-    [events],
-  )
-
-  const decide = useCallback(
-    async (approval: ApprovalRequest, decision: 'approved' | 'rejected', note: string) => {
-      setActionError(null)
-      const result = await controlApi.decideApproval(approval.id, decision, note)
-      if (!result.ok) {
-        setActionError(result.error)
-        return
-      }
-      setNotice(`Request #${approval.id} ${decision}.`)
-      approvals.reload()
-    },
-    [approvals],
-  )
-
-  const revokeAll = useCallback(
-    async (admin: AdminAccount) => {
-      setActionError(null)
-      setConfirm(null)
-      setRevoking(null)
-      const outcome = await run({ permission: 'admin.manage' }, () => controlApi.revokeAllSessions(admin.id))
-      if (outcome.status === 'failed') {
-        setActionError(outcome.error)
-        return
-      }
-      if (outcome.status === 'cancelled') return
-      setNotice(`Revoked ${outcome.value.revoked} session${outcome.value.revoked === 1 ? '' : 's'}.`)
-      sessions.reload()
-    },
-    [run, sessions],
-  )
-
-  if (!canRead) {
-    return (
-      <div className="control-body">
-        <SectionHeader eyebrow="Admin workspace" title="Security center" description="Sign-in activity, sessions and privilege decisions." />
-        <Alert tone="warn">
-          Your role does not grant access to security events. The server enforces this independently, so the request
-          would be refused even if it were shown.
-        </Alert>
-      </div>
-    )
-  }
-
-  const summary = events.data?.summary
-  const pending = approvals.data?.approvals ?? []
-  const unacknowledged = (events.data?.rows ?? []).filter((event) => !event.acknowledged)
+  const summary = alerts.data?.summary
 
   return (
-    <div className="control-body">
-      <SectionHeader
-        eyebrow="Admin workspace"
-        title="Security center"
-        description="Monitor sessions, alerts, and local integrity checks."
-        actions={
-          <button
-            type="button"
-            className="btn-primary"
-            onClick={() => {
-              for (const key of ['events', 'sessions', 'approvals', 'accounts']) {
-                if (visited[key]) {
-                  if (key === 'events') events.reload()
-                  if (key === 'sessions') sessions.reload()
-                  if (key === 'approvals') approvals.reload()
-                  if (key === 'accounts') accounts.reload()
-                }
-              }
-            }}
-          >
-            <Icon name="refresh" />
-            Refresh
-          </button>
-        }
+    <>
+      <PageHead
+        title="Security"
+        actions={<Button icon="refresh" onClick={() => { for (const name of visited) byTab[name].reload() }}>Refresh</Button>}
       />
-
-      {notice && <Alert tone="success">{notice}</Alert>}
-      {actionError && <Alert tone="error">{actionError}</Alert>}
-
-      <div className="kpi-row" style={{ marginBottom: 22 }}>
-        <Kpi
-          icon="alert"
-          tone="red"
-          label="Critical alerts"
-          value={summary?.unacknowledged_critical ?? 0}
-          sub="unacknowledged"
-          alarm={summary ? summary.unacknowledged_critical > 0 : false}
-        />
-        <Kpi icon="warning" tone="amber" label="Warnings" value={summary?.unacknowledged_warning ?? 0} sub="unacknowledged" />
-        <Kpi icon="key" tone="orange" label="Failed sign-ins" value={summary?.failed_logins_24h ?? 0} sub="in the last 24 hours" />
-        <Kpi icon="users" tone="blue" label="Active sessions" value={summary?.active_sessions ?? 0} sub="able to act" />
-        <Kpi
-          icon="lock"
-          tone="slate"
-          label="Locked accounts"
-          value={summary?.locked_accounts ?? 0}
-          sub="after failed sign-ins"
-          warn={summary ? summary.locked_accounts > 0 : false}
-        />
-        <Kpi
-          icon="shield"
-          tone="slate"
-          label="Without a second factor"
-          value={summary?.admins_without_mfa ?? 0}
-          sub="active accounts"
-          warn={summary ? summary.admins_without_mfa > 0 : false}
-        />
-      </div>
-
-      <nav className="tabs" role="tablist">
-        {(
-          [
-            ['events', 'Security events', unacknowledged.length || null],
-            ['sessions', 'Sessions', sessions.data?.sessions.filter((item) => !item.revoked_at).length ?? null],
-            ['approvals', 'Approvals', pending.length || null],
-            ['accounts', 'Administrators', accounts.data?.admins.length ?? null],
-          ] as const
-        ).map(([id, label, count]) => (
-          <button
-            key={id}
-            type="button"
-            role="tab"
-            aria-selected={tab === id}
-            className={`tab${tab === id ? ' active' : ''}`}
-            onClick={() => openTab(id)}
-          >
-            {label}
-            {count !== null && <span className="tab-count">{count}</span>}
-          </button>
-        ))}
-      </nav>
-
-      {tab === 'events' && (
-        <ControlCard
-          eyebrow="Events"
-          title="Security events"
-          description="Recorded separately from the audit trail: authentication outcomes, denials and privilege changes."
-        >
-          {events.error && <Alert tone="error">{events.error}</Alert>}
-          <DataTable
-            columns={eventColumns}
-            rows={events.data?.rows ?? []}
-            rowKey={(row) => row.id}
-            searchPlaceholder="Search summaries, accounts or addresses…"
-            pageSize={25}
-            dense
-            caption="Security events"
-            emptyTitle="No security events recorded"
-            emptyBody={<p>Sign-in activity and privilege decisions will appear here.</p>}
-            rowActions={
-              canManage
-                ? (event: SecurityEvent) =>
-                    event.acknowledged ? (
-                      <span className="cell-secondary">acknowledged</span>
-                    ) : (
-                      <button
-                        type="button"
-                        className="link-button"
-                        onClick={() => void acknowledge(event)}
-                        title="Record that a human has seen this. The event itself is kept."
-                      >
-                        Acknowledge
-                      </button>
-                    )
-                : undefined
-            }
-            filters={[
-              {
-                key: 'severity',
-                label: 'Severity',
-                match: (row: SecurityEvent, value: string) => row.severity === value,
-                options: ['critical', 'warning', 'notice', 'info'].map((value) => ({
-                  value,
-                  label: SEVERITY_LABELS[value],
-                })),
-              },
-              {
-                key: 'acknowledged',
-                label: 'Acknowledged',
-                match: (row: SecurityEvent, value: string) =>
-                  value === 'yes' ? row.acknowledged : !row.acknowledged,
-                options: [
-                  { value: 'no', label: 'Not yet acknowledged' },
-                  { value: 'yes', label: 'Acknowledged' },
-                ],
-              },
-              {
-                key: 'kind',
-                label: 'Kind',
-                match: (row: SecurityEvent, value: string) => row.kind === value,
-                options: Object.entries(KIND_LABELS).map(([value, label]) => ({ value, label })),
-              },
-            ]}
-          />
-        </ControlCard>
+      {summary && (
+        <Stats>
+          <Stat label="Critical alerts" value={summary.unacknowledged_critical} tone={summary.unacknowledged_critical > 0 ? 'stop' : undefined} sub="Not acknowledged" />
+          <Stat label="Warnings" value={summary.unacknowledged_warning} tone={summary.unacknowledged_warning > 0 ? 'soon' : undefined} sub="Not acknowledged" />
+          <Stat label="Failed sign-ins" value={summary.failed_logins_24h} sub="Last 24 hours" />
+          <Stat label="Signed in now" value={summary.active_sessions} />
+          <Stat label="Locked accounts" value={summary.locked_accounts} tone={summary.locked_accounts > 0 ? 'soon' : undefined} />
+          <Stat label="No two-step sign-in" value={summary.admins_without_mfa} tone={summary.admins_without_mfa > 0 ? 'soon' : undefined} sub="Active accounts" />
+        </Stats>
       )}
-
-      {tab === 'sessions' && (
-        <ControlCard
-          eyebrow="Sessions"
-          title="Administrator sessions"
-          description="Every session that exists, whether active or revoked. Revocation takes effect on the next request."
-        >
-          {sessions.error && <Alert tone="error">{sessions.error}</Alert>}
-          <p className="preview-footnote">
-            Session tokens are never sent to the browser, so revocation is offered per account rather than per session.
-            It signs that person out everywhere and takes effect immediately.
-          </p>
-          <DataTable
-            columns={sessionColumns}
-            rows={sessions.data?.sessions ?? []}
-            rowKey={(row) => `${row.admin_id}:${row.created_at}:${row.ip ?? ''}`}
-            searchPlaceholder="Search by account or address…"
-            searchKeys={['display_name', 'username', 'ip']}
-            pageSize={25}
-            dense
-            caption="Administrator sessions"
-            emptyTitle="No sessions"
-            rowActions={
-              canManage
-                ? (session: AdminSessionSummary) => {
-                    if (session.revoked_at) return <span className="cell-secondary">—</span>
-                    const admin = accounts.data?.admins.find((item) => item.id === session.admin_id)
-                    return (
-                      <button
-                        type="button"
-                        className="link-button link-danger"
-                        onClick={() => {
-                          if (!admin) return
-                          setRevoking(admin)
-                          setConfirm({
-                            title: `Revoke all sessions for ${admin.display_name}?`,
-                            confirmLabel: 'Revoke sessions',
-                            tone: 'danger',
-                            body: (
-                              <p>
-                                Every open session belonging to <strong>{admin.display_name}</strong> will be
-                                terminated. They will be signed out and must authenticate again.
-                              </p>
-                            ),
-                            footnote:
-                              admin.id === adminId
-                                ? 'Your current session stays signed in. This is how you sign out other devices you no longer have.'
-                                : 'Recorded in the audit trail and the security log with your account, the request id and the result.',
-                          })
-                        }}
-                      >
-                        Revoke all
-                      </button>
-                    )
-                  }
-                : undefined
-            }
-          />
-        </ControlCard>
-      )}
-
-      {tab === 'approvals' && <ApprovalsCard pending={pending} adminId={adminId} onDecide={decide} />}
-
-      {tab === 'accounts' && (
-        <AccountsCard
-          adminId={adminId}
-          role={role}
-          data={accounts.data?.admins ?? []}
-          onChanged={() => {
-            accounts.reload()
-            events.reload()
-          }}
-          onError={setActionError}
-        />
-      )}
-
-      {confirm && (
-        <ConfirmDialog
-          options={confirm}
-          onCancel={() => {
-            setConfirm(null)
-            setRevoking(null)
-          }}
-          onConfirm={() => {
-            if (revoking) void revokeAll(revoking)
-          }}
-        />
-      )}
-    </div>
+      <Tabs
+        label="Security"
+        value={tab}
+        onChange={(next) => {
+          setTab(next)
+          setVisited((current) => (current.includes(next) ? current : [...current, next]))
+        }}
+        items={[
+          { value: 'alerts', label: 'Alerts', count: unseen, alert: Boolean(unseen) },
+          { value: 'sessions', label: 'Sessions' },
+          { value: 'approvals', label: 'Approvals', count: approvals.data?.approvals.length },
+          { value: 'accounts', label: 'Accounts' },
+        ]}
+      >
+        <LoadState loaded={byTab[tab] as Loaded<unknown>} label="Loading…" />
+        {tab === 'alerts' && alerts.data && <Alerts rows={alerts.data.rows} canManage={roleHas(role, 'security.manage')} onChanged={alerts.reload} />}
+        {tab === 'sessions' && sessions.data && <Sessions rows={sessions.data.sessions} canManage={roleHas(role, 'admin.manage')} adminId={adminId} onChanged={sessions.reload} />}
+        {tab === 'approvals' && approvals.data && <Approvals rows={approvals.data.approvals} adminId={adminId} onChanged={approvals.reload} />}
+        {tab === 'accounts' && accounts.data && <Accounts rows={accounts.data.admins} canManage={roleHas(role, 'admin.manage')} adminId={adminId} onChanged={() => { accounts.reload(); alerts.reload() }} />}
+      </Tabs>
+    </>
   )
 }
 
-/* ------------------------------------------------------------- columns --- */
+/* --------------------------------------------------------------- alerts --- */
 
-const eventColumns: Column<SecurityEvent>[] = [
-    {
-      key: 'created_at',
-      header: 'When',
-      width: '170px',
-      render: (event) => (
-        <div className="cell-stack">
-          <span className="data">{formatInstant(event.created_at).slice(5)}</span>
-          <span className="cell-secondary">{formatAge(event.created_at)}</span>
-        </div>
-      ),
-    },
+function Alerts({ rows, canManage, onChanged }: { rows: SecurityEvent[]; canManage: boolean; onChanged: () => void }) {
+  const { run } = useElevation()
+  const acknowledge = async (event: SecurityEvent) => {
+    const outcome = await run({ permission: 'security.manage' }, () => controlApi.acknowledgeSecurityEvent(event.id))
+    if (outcome.status === 'failed') toast.error('Couldn’t acknowledge that', outcome.error)
+    if (outcome.status === 'done') onChanged()
+  }
+
+  const columns: Column<SecurityEvent>[] = [
     {
       key: 'severity',
-      header: 'Severity',
+      header: 'Level',
       width: '110px',
+      value: (event) => Object.keys(SEVERITY).indexOf(event.severity),
+      render: (event) => <Badge tone={SEVERITY[event.severity].tone}>{SEVERITY[event.severity].label}</Badge>,
+    },
+    {
+      key: 'summary',
+      header: 'What happened',
       render: (event) => (
-        <span className="severity-badge">
-          <span className={`severity-dot severity-${event.severity}`} aria-hidden="true" />
-          {SEVERITY_LABELS[event.severity] ?? event.severity}
+        <span className="cell-lines">
+          <strong>{KIND_LABELS[event.kind] ?? event.kind}</strong>
+          <span className="muted">{event.summary}</span>
         </span>
       ),
     },
     {
-      key: 'kind',
-      header: 'Event',
-      width: '210px',
-      render: (event) => (
-        <div className="cell-stack">
-          <span>{KIND_LABELS[event.kind] ?? event.kind}</span>
-          <code className="cell-secondary">{event.kind}</code>
-        </div>
-      ),
-    },
-    {
-      key: 'summary',
-      header: 'Detail',
-      render: (event) => (
-        <div className="cell-stack">
-          <span>{event.summary}</span>
-          <span className="cell-secondary">
-            {event.admin_label || 'unidentified'}
-            {event.ip ? ` · ${event.ip}` : ''}
-          </span>
-        </div>
-      ),
-    },
-    {
-      key: 'acknowledged',
-      header: 'Acknowledged',
+      key: 'admin_label',
+      header: 'Who',
       secondary: true,
-      render: (event) =>
-        event.acknowledged ? (
-          <span className="cell-secondary">{formatAge(event.acknowledged_at)}</span>
-        ) : (
-          <span className="pill pill-withdrawn">pending</span>
-        ),
-    },
-]
-
-const sessionColumns: Column<AdminSessionSummary>[] = [
-    {
-      key: 'display_name',
-      header: 'Administrator',
-      render: (session) => (
-        <div className="cell-stack">
-          <span className="cell-primary">
-            {session.display_name}
-            {session.current && <span className="pill pill-inline">this session</span>}
-          </span>
-          <span className="cell-secondary">{ROLE_LABELS[session.role]}</span>
-        </div>
+      render: (event) => (
+        <span className="cell-lines">
+          <span>{event.admin_label || 'Unknown'}</span>
+          {event.ip && <span className="muted num">{event.ip}</span>}
+        </span>
       ),
     },
     {
       key: 'created_at',
-      header: 'Started',
-      render: (session) => (
-        <div className="cell-stack">
-          <span className="data">{formatInstant(session.created_at).slice(5)}</span>
-          <span className="cell-secondary">{formatAge(session.created_at)}</span>
-        </div>
+      header: 'When',
+      width: '180px',
+      render: (event) => (
+        <span className="cell-lines">
+          <span className="num">{formatInstant(event.created_at)}</span>
+          <span className="muted">{formatAge(event.created_at)}</span>
+        </span>
       ),
     },
+  ]
+  return (
+    <Sheet flush>
+      <DataTable
+        columns={columns}
+        rows={rows}
+        rowKey={(row) => row.id}
+        caption="Security alerts"
+        searchPlaceholder="Search alerts"
+        searchKeys={['summary', 'admin_label', 'ip', 'kind']}
+        emptyTitle="No alerts"
+        emptyBody={<p>Sign-ins and refused actions will be listed here.</p>}
+        filters={[
+          {
+            key: 'severity',
+            label: 'Level',
+            match: (row, value) => row.severity === value,
+            options: Object.entries(SEVERITY).map(([value, { label }]) => ({ value, label })),
+          },
+          {
+            key: 'acknowledged',
+            label: 'Seen',
+            match: (row, value) => (value === 'yes') === row.acknowledged,
+            options: [{ value: 'no', label: 'Not acknowledged' }, { value: 'yes', label: 'Acknowledged' }],
+          },
+          {
+            key: 'kind',
+            label: 'Event',
+            match: (row, value) => row.kind === value,
+            options: Object.entries(KIND_LABELS).map(([value, label]) => ({ value, label })),
+          },
+        ]}
+        rowActions={(event) =>
+          event.acknowledged ? (
+            <span className="muted">Seen {formatAge(event.acknowledged_at)}</span>
+          ) : canManage ? (
+            <Button size="sm" onClick={() => void acknowledge(event)}>Acknowledge</Button>
+          ) : (
+            <span className="muted">Not seen</span>
+          )
+        }
+      />
+    </Sheet>
+  )
+}
+
+/* ------------------------------------------------------------- sessions --- */
+
+function Sessions({ rows, canManage, adminId, onChanged }: { rows: AdminSessionSummary[]; canManage: boolean; adminId: number; onChanged: () => void }) {
+  const { run } = useElevation()
+  const confirm = useConfirm()
+  const [error, setError] = useState<string | null>(null)
+
+  const signOut = async (session: AdminSessionSummary) => {
+    const own = session.admin_id === adminId
+    const answer = await confirm({
+      title: own ? 'Sign out your other devices?' : `Sign out ${session.display_name}?`,
+      confirmLabel: 'Sign out',
+      tone: 'danger',
+      body: <p>{own ? 'You stay signed in here. Every other session of yours ends now.' : 'Every session they have ends now. They can sign in again.'}</p>,
+    })
+    if (!answer) return
+    setError(null)
+    // The session list holds no token, so sessions are ended per person.
+    const outcome = await run(
+      {
+        permission: 'admin.manage',
+        twoPerson: {
+          permission: 'admin.manage',
+          action: 'session.revoke_all',
+          resource: 'sessions',
+          payloadSummary: `Sign out ${session.display_name} (${session.username}) everywhere.`,
+          justification: '',
+        },
+      },
+      () => controlApi.revokeAllSessions(session.admin_id),
+    )
+    if (outcome.status === 'failed') setError(outcome.error)
+    if (outcome.status !== 'done') return
+    toast.success(`${plural(outcome.value.revoked, 'session')} ended`)
+    onChanged()
+  }
+
+  const stateOf = (session: AdminSessionSummary) =>
+    session.revoked_at ? 'Ended' : Date.parse(session.expires_at) <= Date.now() ? 'Expired' : 'Active'
+  const columns: Column<AdminSessionSummary>[] = [
     {
-      key: 'last_seen_at',
-      header: 'Last seen',
-      render: (session) => <span className="cell-secondary">{formatAge(session.last_seen_at)}</span>,
+      key: 'display_name',
+      header: 'Admin',
+      render: (session) => (
+        <span className="cell-lines">
+          <strong>{session.display_name}{session.current && ' (this session)'}</strong>
+          <span className="muted">{ROLE_LABELS[session.role]}</span>
+        </span>
+      ),
     },
-    {
-      key: 'mfa_verified_at',
-      header: 'Second factor',
-      secondary: true,
-      render: (session) =>
-        session.mfa_verified_at ? (
-          <span className="pill pill-approved">verified</span>
-        ) : (
-          <span className="pill pill-draft">password only</span>
-        ),
-    },
-    { key: 'ip', header: 'Source', secondary: true, render: (session) => <span className="data cell-secondary">{session.ip ?? '—'}</span> },
+    { key: 'created_at', header: 'Signed in', render: (session) => <span className="num">{formatInstant(session.created_at)}</span> },
+    { key: 'last_seen_at', header: 'Last active', secondary: true, render: (session) => formatAge(session.last_seen_at) },
+    { key: 'mfa_verified_at', header: 'Signed in with', secondary: true, render: (session) => (session.mfa_verified_at ? 'Password and code' : 'Password') },
+    { key: 'ip', header: 'Address', secondary: true, render: (session) => <span className="num">{session.ip ?? '–'}</span> },
     {
       key: 'state',
       header: 'State',
-      render: (session) =>
-        session.revoked_at ? (
-          <div className="cell-stack">
-            <span className="pill pill-disqualified">revoked</span>
-            <span className="cell-secondary">{session.revoked_reason}</span>
-          </div>
-        ) : Date.parse(session.expires_at) <= Date.now() ? (
-          <span className="pill pill-draft">expired</span>
-        ) : (
-          <span className="pill pill-approved">active</span>
-        ),
+      value: stateOf,
+      render: (session) => (
+        <span className="cell-lines">
+          <Badge tone={stateOf(session) === 'Active' ? 'open' : 'neutral'}>{stateOf(session)}</Badge>
+          {session.revoked_reason && <span className="muted">{session.revoked_reason}</span>}
+        </span>
+      ),
     },
-]
+  ]
+  return (
+    <div className="stack">
+      {error && <Notice tone="stop">{error}</Notice>}
+      <Sheet flush>
+        <DataTable
+          columns={columns}
+          rows={rows}
+          rowKey={(row) => row.id}
+          rowLabel={(row) => row.display_name}
+          caption="Admin sessions"
+          searchPlaceholder="Search people"
+          searchKeys={['display_name', 'username', 'ip']}
+          emptyTitle="No sessions"
+          filters={[
+            {
+              key: 'state',
+              label: 'State',
+              match: (row, value) => stateOf(row) === value,
+              options: ['Active', 'Ended', 'Expired'].map((value) => ({ value, label: value })),
+            },
+          ]}
+          rowActions={
+            canManage
+              ? (session) =>
+                  stateOf(session) === 'Active' && (
+                    <Button size="sm" onClick={() => void signOut(session)}>{session.admin_id === adminId ? 'Sign out others' : 'Sign out'}</Button>
+                  )
+              : undefined
+          }
+        />
+      </Sheet>
+    </div>
+  )
+}
 
 /* ------------------------------------------------------------ approvals --- */
 
-function ApprovalsCard({
-  pending,
-  adminId,
-  onDecide,
-}: {
-  pending: ApprovalRequest[]
-  adminId: number
-  onDecide: (approval: ApprovalRequest, decision: 'approved' | 'rejected', note: string) => Promise<void>
-}) {
-  const [active, setActive] = useState<{ approval: ApprovalRequest; decision: 'approved' | 'rejected' } | null>(null)
-
-  if (pending.length === 0) {
+function Approvals({ rows, adminId, onChanged }: { rows: ApprovalRequest[]; adminId: number; onChanged: () => void }) {
+  const [deciding, setDeciding] = useState<{ request: ApprovalRequest; approve: boolean } | null>(null)
+  if (rows.length === 0) {
     return (
-      <ControlCard eyebrow="Two-person control" title="Approvals" description="Operations that need a second administrator are listed here.">
-        <EmptyState title="Nothing waiting" icon="check-circle">
-          <p>
-            When an action needs two-person control, the requesting administrator raises it here and a{' '}
-            <em>different</em> administrator decides. Nobody can approve their own request.
-          </p>
-        </EmptyState>
-      </ControlCard>
+      <Sheet>
+        <Empty title="Nothing waiting for approval">
+          <p>Restoring a backup, resetting the server and changing an account all need a second admin. Their requests appear here.</p>
+        </Empty>
+      </Sheet>
     )
   }
-
   return (
-    <ControlCard
-      eyebrow="Two-person control"
-      title="Approvals awaiting a second administrator"
-      description="Each request names the operation, who asked, and why. Approving unlocks the operation for the requester."
-    >
-      <ul className="approval-queue">
-        {pending.map((approval) => {
-          const own = approval.requested_by === adminId
+    <>
+      <ul className="approvals">
+        {rows.map((request) => {
+          const own = request.requested_by === adminId
+          const expired = Date.parse(request.expires_at) <= Date.now()
           return (
-            <li key={approval.id} className="approval-queue-row">
-              <div className="approval-queue-body">
-                <div className="approval-queue-head">
-                  <span className="cell-primary">{approval.action}</span>
-                  <code className="cell-secondary">{approval.permission}</code>
+            <li key={request.id}>
+              <Sheet
+                title={request.payload_summary || request.action}
+                description={`${request.requested_by_label} asked ${formatAge(request.requested_at)}. ${expired ? 'Expired' : 'Expires'} ${formatInstant(request.expires_at)}.`}
+              >
+                <blockquote>{request.justification}</blockquote>
+                <div className="signatures">
+                  <span data-signed>{own ? 'You' : request.requested_by_label}</span>
+                  <span>{own ? 'Another admin' : 'You'}</span>
                 </div>
-                <p className="cell-secondary">
-                  Requested by {approval.requested_by_label} {formatAge(approval.requested_at)} &middot; expires{' '}
-                  {formatAge(approval.expires_at)} &middot; request {approval.request_id}
-                </p>
-                {approval.payload_summary && <p className="approval-payload">{approval.payload_summary}</p>}
-                {approval.justification && (
-                  <blockquote className="approval-justification">&ldquo;{approval.justification}&rdquo;</blockquote>
-                )}
-              </div>
-              <div className="approval-queue-actions">
-                {own ? (
-                  <span className="cell-secondary">You raised this. Another administrator must decide it.</span>
+                {expired ? (
+                  <p className="muted">This ran out before anyone decided. {own ? 'You' : request.requested_by_label} can ask again.</p>
+                ) : own ? (
+                  <p className="muted">You asked for this, so a different admin has to decide.</p>
                 ) : (
-                  <>
-                    <button
-                      type="button"
-                      className="btn-confirm btn-confirm-small"
-                      onClick={() => setActive({ approval, decision: 'approved' })}
-                    >
-                      Approve
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-cancel"
-                      onClick={() => setActive({ approval, decision: 'rejected' })}
-                    >
-                      Reject
-                    </button>
-                  </>
+                  <div className="form-actions">
+                    <Button variant="primary" onClick={() => setDeciding({ request, approve: true })}>Approve</Button>
+                    <Button onClick={() => setDeciding({ request, approve: false })}>Reject</Button>
+                  </div>
                 )}
-              </div>
+              </Sheet>
             </li>
           )
         })}
       </ul>
-
-      {active && (
-        <ApprovalDecisionDialog
-          approval={active.approval}
-          decision={active.decision}
-          onCancel={() => setActive(null)}
-          onConfirm={async (note) => {
-            await onDecide(active.approval, active.decision, note ?? '')
-            setActive(null)
+      {deciding && (
+        <Decide
+          {...deciding}
+          onClose={() => setDeciding(null)}
+          onDone={() => {
+            setDeciding(null)
+            onChanged()
           }}
         />
       )}
-    </ControlCard>
+    </>
   )
 }
 
-function ApprovalDecisionDialog({
-  approval,
-  decision,
-  onCancel,
-  onConfirm,
-}: {
-  approval: ApprovalRequest
-  decision: 'approved' | 'rejected'
-  onCancel: () => void
-  onConfirm: (note?: string) => Promise<void>
-}) {
+function Decide({ request, approve, onClose, onDone }: { request: ApprovalRequest; approve: boolean; onClose: () => void; onDone: () => void }) {
   const [note, setNote] = useState('')
   const [busy, setBusy] = useState(false)
-  const approving = decision === 'approved'
+  const [error, setError] = useState<string | null>(null)
+  const submit = async () => {
+    setBusy(true)
+    const result = await controlApi.decideApproval(request.id, approve ? 'approved' : 'rejected', note)
+    setBusy(false)
+    if (!result.ok) {
+      setError(result.error)
+      return
+    }
+    toast.success(approve ? 'Request approved' : 'Request rejected')
+    onDone()
+  }
   return (
-    <Modal
-      title={approving ? `Approve: ${approval.action}?` : `Reject: ${approval.action}?`}
-      onClose={onCancel}
+    <Dialog
+      title={approve ? 'Approve this request?' : 'Reject this request?'}
+      onClose={onClose}
       footer={
         <>
-          <button type="button" className="btn-cancel" onClick={onCancel}>
-            Cancel
-          </button>
-          <button
-            type="button"
-            className={approving ? 'btn-confirm' : 'btn-confirm btn-confirm-danger'}
-            disabled={busy}
-            onClick={async () => {
-              setBusy(true)
-              await onConfirm(note)
-              setBusy(false)
-            }}
-          >
-            {busy ? 'Recording…' : approving ? 'Approve' : 'Reject'}
-          </button>
+          <DialogClose>Cancel</DialogClose>
+          <Button variant={approve ? 'primary' : 'danger'} loading={busy} onClick={() => void submit()}>{approve ? 'Approve' : 'Reject'}</Button>
         </>
       }
     >
-      {approving ? (
-        <>
-          <p>
-            You are approving <strong>{approval.requested_by_label}</strong> to perform{' '}
-            <strong>{approval.action}</strong>, which requires <code>{approval.permission}</code>.
-          </p>
-          {approval.payload_summary && <p className="approval-payload">{approval.payload_summary}</p>}
-          <Alert tone="warn">
-            Your decision unlocks that operation. It does not perform it &mdash; the requester still runs it, and both
-            names appear in the audit trail.
-          </Alert>
-        </>
-      ) : (
-        <p>
-          Rejecting means <strong>{approval.requested_by_label}</strong> cannot perform{' '}
-          <strong>{approval.action}</strong>. Nothing is changed on the platform.
-        </p>
-      )}
-      <label className="confirm-typed-label" htmlFor="approval-note">
-        Note for the audit trail
-      </label>
-      <textarea
-        id="approval-note"
-        rows={2}
-        value={note}
-        maxLength={400}
-        onChange={(event) => setNote(event.target.value)}
-        placeholder="Why you are making this decision."
-      />
-    </Modal>
+      <p>
+        {approve
+          ? `${request.requested_by_label} will be able to do this once. Approving doesn’t do it for them. Both names go in the audit log.`
+          : `${request.requested_by_label} won’t be able to do this. Nothing changes on the server.`}
+      </p>
+      <Notice>{request.payload_summary || request.action}</Notice>
+      <Field label="Note" optional hint="Saved in the audit log.">
+        <TextArea rows={2} value={note} maxLength={400} onChange={(event) => setNote(event.target.value)} />
+      </Field>
+      {error && <Notice tone="stop">{error}</Notice>}
+    </Dialog>
   )
 }
 
 /* ------------------------------------------------------------- accounts --- */
 
-function AccountsCard({
-  adminId,
-  role,
-  data,
-  onChanged,
-  onError,
-}: {
-  adminId: number
-  role: AdminRole
-  data: AdminAccount[]
-  onChanged: () => void
-  onError: (message: string) => void
-}) {
+const ROLE_OPTIONS = ADMIN_ROLES.map((value) => ({ value, label: ROLE_LABELS[value], detail: ROLE_DESCRIPTIONS[value] }))
+const PASSWORD_HINT = 'At least 12 characters, using three of: lower case, upper case, numbers, symbols.'
+
+type AccountDialog = { kind: 'add' } | { kind: 'role' | 'password'; admin: AdminAccount }
+
+function Accounts({ rows, canManage, adminId, onChanged }: { rows: AdminAccount[]; canManage: boolean; adminId: number; onChanged: () => void }) {
+  const confirm = useConfirm()
   const { run } = useElevation()
-  const canManage = roleHas(role, 'admin.manage')
-  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [dialog, setDialog] = useState<AccountDialog | null>(null)
 
-  const update = useCallback(
-    async (admin: AdminAccount, patch: { role?: string; disabled?: boolean; unlock?: boolean }) => {
-      onError('')
-      setBusy(true)
-      const outcome = await run(
-        {
-          permission: 'admin.manage',
-          twoPerson: {
-            permission: 'admin.manage',
-            action: `admin.${patch.role ? 'role' : patch.disabled !== undefined ? 'status' : 'unlock'}`,
-            resource: `admin:${admin.username}`,
-            payloadSummary: `Change ${admin.display_name} (${admin.username})`,
-            justification: '',
-          },
-        },
-        (approvalToken) => controlApi.updateAccount(admin.id, patch, approvalToken),
-      )
-      setBusy(false)
-      if (outcome.status === 'failed') {
-        onError(outcome.error)
-        return
-      }
-      if (outcome.status === 'cancelled') return
+  /** Every account change needs a second admin, who is shown `summary`. */
+  const attempt = async <T,>(action: string, resource: string, summary: string, done: string, call: (token?: string) => Promise<ActionResult<T>>) => {
+    setError(null)
+    const outcome = await run(
+      { permission: 'admin.manage', twoPerson: { permission: 'admin.manage', action, resource, payloadSummary: summary, justification: '' } },
+      call,
+    )
+    if (outcome.status === 'failed') return outcome.error
+    if (outcome.status === 'done') {
+      setDialog(null)
+      toast.success(done)
       onChanged()
-    },
-    [run, onError, onChanged],
-  )
+    }
+    return null
+  }
+  const update = (admin: AdminAccount, patch: { role?: string; disabled?: boolean; unlock?: boolean }, what: string) =>
+    attempt('admin.update', `admin:${admin.username}`, `${what} (${admin.username}).`, `${admin.display_name} updated`, (token) =>
+      controlApi.updateAccount(admin.id, patch, token),
+    )
 
-  const columns: Column<AdminAccount>[] = useMemo(
-    () => [
-      {
-        key: 'display_name',
-        header: 'Administrator',
-        render: (admin) => (
-          <div className="cell-stack">
-            <span className="cell-primary">
-              {admin.display_name}
-              {admin.id === adminId && <span className="pill pill-inline">you</span>}
-            </span>
-            <span className="cell-secondary data">{admin.username}</span>
-          </div>
-        ),
-      },
-      { key: 'role', header: 'Role', render: (admin) => <span className="pill">{ROLE_LABELS[admin.role]}</span> },
-      {
-        key: 'mfa_enabled',
-        header: 'Second factor',
-        render: (admin) =>
-          admin.mfa_enabled ? (
-            <span className="pill pill-approved">enabled</span>
-          ) : (
-            <span className="pill pill-draft">none</span>
-          ),
-      },
-      {
-        key: 'last_login_at',
-        header: 'Last sign-in',
-        render: (admin) => <span className="cell-secondary">{formatAge(admin.last_login_at)}</span>,
-      },
-      {
-        key: 'state',
-        header: 'State',
-        render: (admin) => {
-          const locked = admin.locked_until !== null && Date.parse(admin.locked_until) > Date.now()
-          if (admin.disabled) return <span className="pill pill-disqualified">disabled</span>
-          if (locked) return <span className="pill pill-withdrawn">locked</span>
-          if (admin.must_change_password) return <span className="pill pill-withdrawn">must reset</span>
-          return <span className="pill pill-approved">active</span>
-        },
-      },
-    ],
-    [adminId],
-  )
+  const setDisabled = async (admin: AdminAccount, disabled: boolean) => {
+    if (disabled) {
+      const answer = await confirm({
+        title: `Disable ${admin.display_name}?`,
+        confirmLabel: 'Disable account',
+        tone: 'danger',
+        body: <p>They are signed out and can’t sign in until the account is enabled again.</p>,
+      })
+      if (!answer) return
+    }
+    setError(await update(admin, { disabled }, `${disabled ? 'Disable' : 'Enable'} ${admin.display_name}`))
+  }
+
+  const columns: Column<AdminAccount>[] = [
+    {
+      key: 'display_name',
+      header: 'Admin',
+      render: (admin) => (
+        <span className="cell-lines">
+          <strong>{admin.display_name}{admin.id === adminId && ' (you)'}</strong>
+          <span className="muted">{admin.username}</span>
+        </span>
+      ),
+    },
+    { key: 'role', header: 'Role', render: (admin) => ROLE_LABELS[admin.role] },
+    { key: 'mfa_enabled', header: 'Two-step sign-in', secondary: true, render: (admin) => (admin.mfa_enabled ? 'On' : <Badge tone="soon">Off</Badge>) },
+    { key: 'last_login_at', header: 'Last sign-in', secondary: true, render: (admin) => (admin.last_login_at ? formatAge(admin.last_login_at) : 'Never') },
+    {
+      key: 'state',
+      header: 'State',
+      value: (admin) => (admin.disabled ? 2 : isLocked(admin) ? 1 : 0),
+      render: (admin) =>
+        admin.disabled ? <Badge tone="stop">Disabled</Badge>
+          : isLocked(admin) ? <Badge tone="hold">Locked</Badge>
+            : admin.must_change_password ? <Badge tone="soon">Must change password</Badge>
+              : <Badge tone="open">Active</Badge>,
+    },
+  ]
 
   return (
-    <ControlCard
-      eyebrow="Accounts"
-      title="Administrator accounts"
-      description="Role changes, disabling and password resets all require a second administrator's approval and revoke the account's sessions immediately."
-    >
-      <DataTable
-        columns={columns}
-        rows={data}
-        rowKey={(row) => row.id}
-        searchPlaceholder="Search by name or username…"
-        pageSize={25}
-        dense
-        caption="Administrator accounts"
-        rowActions={(admin) => {
-          if (!canManage || admin.id === adminId) {
-            return <span className="cell-secondary">{admin.id === adminId ? 'your own account' : 'view only'}</span>
+    <div className="stack">
+      {error && <Notice tone="stop">{error}</Notice>}
+      <Sheet
+        flush
+        title="Admin accounts"
+        description="A second admin has to approve any change to an account, and the person is signed out when it is made."
+        actions={canManage && <Button variant="primary" icon="plus" onClick={() => setDialog({ kind: 'add' })}>Add admin</Button>}
+      >
+        <DataTable
+          columns={columns}
+          rows={rows}
+          rowKey={(row) => row.id}
+          rowLabel={(row) => row.display_name}
+          caption="Admin accounts"
+          searchPlaceholder="Search admins"
+          searchKeys={['display_name', 'username']}
+          rowActions={
+            canManage
+              ? (admin) =>
+                  admin.id !== adminId && (
+                    <RowMenu
+                      label={`Actions for ${admin.display_name}`}
+                      items={[
+                        { label: 'Change role', icon: 'user', onSelect: () => setDialog({ kind: 'role', admin }) },
+                        { label: 'Reset password', icon: 'key', onSelect: () => setDialog({ kind: 'password', admin }) },
+                        isLocked(admin) && {
+                          label: 'Unlock',
+                          icon: 'lock',
+                          onSelect: () => void update(admin, { unlock: true }, `Unlock ${admin.display_name}`).then(setError),
+                        },
+                        'rule',
+                        { label: admin.disabled ? 'Enable' : 'Disable', icon: admin.disabled ? 'check' : 'close', tone: admin.disabled ? undefined : 'danger', onSelect: () => void setDisabled(admin, !admin.disabled) },
+                      ]}
+                    />
+                  )
+              : undefined
           }
-          const locked = admin.locked_until !== null && Date.parse(admin.locked_until) > Date.now()
-          return (
-            <>
-              <select
-                className="inline-select"
-                aria-label={`Role for ${admin.username}`}
-                value={admin.role}
-                disabled={busy}
-                onChange={(event) => void update(admin, { role: event.target.value })}
-              >
-                {Object.entries(ROLE_LABELS).map(([value, label]) => (
-                  <option key={value} value={value}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-              {locked && (
-                <button type="button" className="link-button" disabled={busy} onClick={() => void update(admin, { unlock: true })}>
-                  Unlock
-                </button>
-              )}
-              <button
-                type="button"
-                className={`link-button${admin.disabled ? '' : ' link-danger'}`}
-                disabled={busy}
-                onClick={() => void update(admin, { disabled: !admin.disabled })}
-              >
-                {admin.disabled ? 'Enable' : 'Disable'}
-              </button>
-            </>
-          )
-        }}
-      />
-      {role === 'observer' && <p className="preview-footnote">Read-only accounts see only what their role permits.</p>}
-    </ControlCard>
+        />
+      </Sheet>
+      {dialog?.kind === 'add' && (
+        <AddAdmin
+          onClose={() => setDialog(null)}
+          onSubmit={(input) =>
+            attempt('admin.create', 'admins', `Add ${input.display_name || input.username} as ${ROLE_LABELS[input.role]}.`, `${input.display_name || input.username} added`, (token) =>
+              controlApi.createAccount(input, token),
+            )
+          }
+        />
+      )}
+      {dialog?.kind === 'role' && (
+        <ChangeRole
+          admin={dialog.admin}
+          onClose={() => setDialog(null)}
+          onSubmit={(next) => update(dialog.admin, { role: next }, `Change ${dialog.admin.display_name} from ${ROLE_LABELS[dialog.admin.role]} to ${ROLE_LABELS[next]}`)}
+        />
+      )}
+      {dialog?.kind === 'password' && (
+        <ResetPassword
+          admin={dialog.admin}
+          onClose={() => setDialog(null)}
+          onSubmit={(password) =>
+            attempt('admin.password', 'admins', `Reset the password for ${dialog.admin.display_name} (${dialog.admin.username}).`, 'Password reset', (token) =>
+              controlApi.resetAccountPassword(dialog.admin.id, password, token),
+            )
+          }
+        />
+      )}
+    </div>
   )
 }
 
-/**
- * A figure tile.
- *
- * Same anatomy as the dashboard's, so the two screens read as one system: tinted
- * icon, label, figure, qualifier. `alarm` and `warn` tint the figure itself,
- * which is the only place colour is allowed to carry meaning on a KPI.
- */
-function Kpi({
-  icon,
-  tone,
-  label,
-  value,
-  sub,
-  alarm,
-  warn,
-}: {
-  icon: 'alert' | 'warning' | 'key' | 'users' | 'lock' | 'shield' | 'ballot' | 'check-circle' | 'trend'
-  tone: 'blue' | 'green' | 'amber' | 'orange' | 'red' | 'slate'
-  label: string
-  value: React.ReactNode
-  sub: string
-  alarm?: boolean
-  warn?: boolean
+/** The frame of an account form. `onSubmit` gives back what went wrong, if anything. */
+function AccountForm({ title, description, action, onClose, onSubmit, children }: {
+  title: string
+  description?: string
+  action: string
+  onClose: () => void
+  onSubmit: () => Promise<string | null>
+  children: ReactNode
 }) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
   return (
-    <div className={`kpi${alarm ? ' kpi-alarm' : ''}${warn ? ' kpi-warn' : ''}`}>
-      <div className="stat-card-top">
-        <span className={`icon-tile icon-tile-sm tile-${tone}`}>
-          <Icon name={icon} />
-        </span>
-        <span className="kpi-label">{label}</span>
-      </div>
-      <span className="kpi-value">{value}</span>
-      <span className="kpi-sub">{sub}</span>
-    </div>
+    <Dialog
+      title={title}
+      description={description}
+      onClose={onClose}
+      footer={
+        <>
+          <DialogClose>Cancel</DialogClose>
+          <Button type="submit" form="account-form" variant="primary" loading={busy}>{action}</Button>
+        </>
+      }
+    >
+      <form
+        id="account-form"
+        className="form"
+        onSubmit={async (event) => {
+          event.preventDefault()
+          setBusy(true)
+          setError(await onSubmit())
+          setBusy(false)
+        }}
+      >
+        {error && <Notice tone="stop">{error}</Notice>}
+        {children}
+      </form>
+    </Dialog>
+  )
+}
+
+function AddAdmin({ onClose, onSubmit }: { onClose: () => void; onSubmit: (input: { username: string; password: string; display_name: string; role: AdminRole }) => Promise<string | null> }) {
+  const [form, setForm] = useState({ username: '', password: '', display_name: '', role: 'election_officer' as AdminRole })
+  return (
+    <AccountForm title="Add an admin" action="Add admin" onClose={onClose} onSubmit={() => onSubmit(form)}>
+      <FieldRow>
+        <Field label="Name">
+          <TextInput value={form.display_name} required autoFocus autoComplete="off" onChange={(event) => setForm({ ...form, display_name: event.target.value })} />
+        </Field>
+        <Field label="Username">
+          <TextInput value={form.username} required minLength={3} maxLength={40} autoComplete="off" autoCapitalize="none" spellCheck={false} onChange={(event) => setForm({ ...form, username: event.target.value })} />
+        </Field>
+      </FieldRow>
+      <Field label="Role" hint={ROLE_DESCRIPTIONS[form.role]}>
+        <Select value={form.role} options={ROLE_OPTIONS} onChange={(role) => setForm({ ...form, role })} />
+      </Field>
+      <Field label="First password" hint={PASSWORD_HINT}>
+        <PasswordInput value={form.password} required minLength={12} autoComplete="new-password" onChange={(event) => setForm({ ...form, password: event.target.value })} />
+      </Field>
+    </AccountForm>
+  )
+}
+
+function ChangeRole({ admin, onClose, onSubmit }: { admin: AdminAccount; onClose: () => void; onSubmit: (role: AdminRole) => Promise<string | null> }) {
+  const [role, setRole] = useState(admin.role)
+  return (
+    <AccountForm title={`Change ${admin.display_name}’s role`} action="Change role" onClose={onClose} onSubmit={async () => (role === admin.role ? 'Choose a different role.' : onSubmit(role))}>
+      <Field label="Role" hint={ROLE_DESCRIPTIONS[role]}>
+        <Select value={role} options={ROLE_OPTIONS} onChange={setRole} />
+      </Field>
+    </AccountForm>
+  )
+}
+
+function ResetPassword({ admin, onClose, onSubmit }: { admin: AdminAccount; onClose: () => void; onSubmit: (password: string) => Promise<string | null> }) {
+  const [password, setPassword] = useState('')
+  return (
+    <AccountForm title={`Reset ${admin.display_name}’s password`} description="They are signed out everywhere. Give them this password in person." action="Reset password" onClose={onClose} onSubmit={() => onSubmit(password)}>
+      <Field label="Temporary password" hint={PASSWORD_HINT}>
+        <PasswordInput value={password} required minLength={12} autoFocus autoComplete="new-password" onChange={(event) => setPassword(event.target.value)} />
+      </Field>
+    </AccountForm>
   )
 }

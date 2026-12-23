@@ -1,32 +1,21 @@
 /**
  * The front door, at `#/` and `#/enter`.
  *
- * It answers one question — "where do I go?" — for two very different people. A
- * voter wants the ballot; an officer wants the console. So the page leads with
- * both doors as plain buttons beside the headline, ahead of anything else, and
- * everything below them is for the visitor who wants to know what this is first.
+ * It answers one question, "where do I go?", for two very different people. A
+ * voter wants the ballot; an officer wants the console. Both doors sit beside the
+ * headline. The other half of the screen is a specimen ballot above a ballot box,
+ * so a visitor can go through the whole vote in miniature before a real one.
  *
- * The hero's other half is a specimen ballot above a ballot box. A visitor can
- * mark it and cast it, so they have been through the whole vote in miniature
- * before they reach a real ballot.
- *
- * The administrator door is a link to `#/admin`, which is the sign-in page while
- * signed out.
+ * Under that is what this server is running now, then how an election works.
  */
 
 import { useEffect, useRef, useState } from 'react'
-import { AuthFrame } from './Shell'
+import type { ElectionSummary } from '../lib/types'
+import { ELECTION_TYPE_LABELS } from '../lib/types'
+import { Icon } from './Icon'
 import { Onboarding, WELCOME_STEPS, replayOnboarding } from './Onboarding'
-
-const YEAR = new Date().getFullYear()
-
-export const DOOR_HERO = {
-  headline: 'A polling station for clubs, councils and campuses.',
-  lede:
-    'Ballot runs a whole election from one machine: the ballot, the voter list, the count and the record of who did what. Voters confirm who they are with a one-time code, and their vote is stored without their name.',
-  statement: 'Sign-in details never leave this server.',
-  meta: `Ballot ${YEAR}`,
-}
+import { SiteFoot, TopBar } from './Shell'
+import { Button, Countdown, LinkButton, Mark, TextButton, paperFor } from './kit'
 
 /** The four stages of an election. They are a real sequence, so they are numbered. */
 const STEPS = [
@@ -36,55 +25,80 @@ const STEPS = [
   { title: 'Certify', detail: 'Close voting, check the count and certify it. Every step is logged.' },
 ]
 
-export function Doorway() {
+export function Doorway({ elections, serverOffsetMs }: { elections: ElectionSummary[]; serverOffsetMs: number }) {
+  const open = elections.filter((election) => election.effective_status === 'open')
   return (
-    <AuthFrame statement={DOOR_HERO.statement} meta={DOOR_HERO.meta}>
-      <section className="door-hero" aria-labelledby="door-title">
-        <div className="door-hero-copy">
-          <h1 id="door-title">{DOOR_HERO.headline}</h1>
-          <p className="door-lede">{DOOR_HERO.lede}</p>
-          <div className="door-actions">
-            <a href="#/vote" className="btn-primary btn-lg">
-              Vote in an election
-            </a>
-            <a href="#/admin" className="btn-outline btn-lg">
-              Sign in to manage elections
-            </a>
+    <div className="page">
+      <TopBar />
+      <main className="door">
+        <section className="door-hero" aria-labelledby="door-title">
+          <div className="door-copy">
+            <h1 id="door-title">A polling station for clubs, councils and campuses.</h1>
+            <p className="door-lede">
+              Ballot runs a whole election from one machine: the ballot, the voter list, the count and the record of who
+              did what. Voters confirm who they are with a one-time code, and their vote is stored without their name.
+            </p>
+            <div className="door-actions">
+              <LinkButton href="#/vote" variant="primary" size="lg">
+                Vote in an election
+              </LinkButton>
+              <LinkButton href="#/admin" size="lg">
+                Sign in to manage elections
+              </LinkButton>
+            </div>
+            <p className="door-note">Voters don&rsquo;t need an account or a password.</p>
           </div>
-          <p className="door-note">Voters don&rsquo;t need an account or a password.</p>
-        </div>
-        <SpecimenBallot />
-      </section>
+          <div className="door-booth">
+            <SpecimenBallot />
+          </div>
+        </section>
 
-      <section className="door-section" aria-labelledby="door-steps">
-        <h2 id="door-steps" className="door-section-title">How an election runs</h2>
-        <ol className="landing-steps">
-          {STEPS.map((step, index) => (
-            <li key={step.title} className="landing-step">
-              <span className="landing-step-n" aria-hidden="true">{index + 1}</span>
-              <h3>{step.title}</h3>
-              <p>{step.detail}</p>
-            </li>
-          ))}
-        </ol>
-      </section>
+        {open.length > 0 && (
+          <section className="door-open" aria-labelledby="door-open-title">
+            <h2 id="door-open-title">Open for voting on this server</h2>
+            <ul>
+              {open.slice(0, 4).map((election) => (
+                <li key={election.id}>
+                  <a className="door-slip" data-paper={paperFor(election.id)} href={`#/vote/${encodeURIComponent(election.id)}`}>
+                    <span className="door-slip-type">{ELECTION_TYPE_LABELS[election.election_type]}</span>
+                    <span className="door-slip-title">{election.title}</span>
+                    <span className="door-slip-foot">
+                      <Countdown targetAt={Date.parse(election.ends_at)} serverOffsetMs={serverOffsetMs} prefix="Closes in " />
+                      <Icon name="arrow-right" />
+                    </span>
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
 
-      <section className="door-section entry-about" aria-labelledby="door-about">
-        <h2 id="door-about" className="entry-about-headline">
-          A ballot is never stored against the person who cast it.
-        </h2>
-        <p className="entry-about-detail">
-          The voter list, the one-time codes and the audit log stay on this machine. What a voter takes away is a
-          receipt code: proof that their ballot was counted, which can be checked later without revealing their
-          choice.
-        </p>
-        <button type="button" className="link-button" onClick={() => replayOnboarding('welcome')}>
-          Take the two-minute tour
-        </button>
-      </section>
-
+        <section className="door-how" aria-labelledby="door-steps">
+          <div className="door-how-head">
+            <h2 id="door-steps">A ballot is never stored against the person who cast it.</h2>
+            <p>
+              The voter list, the one-time codes and the audit log stay on this machine. What a voter takes away is a
+              receipt code: proof that their ballot was counted, which can be checked later without revealing their
+              choice.
+            </p>
+            <TextButton onClick={() => replayOnboarding('welcome')}>Take the two-minute tour</TextButton>
+          </div>
+          <ol className="door-steps">
+            {STEPS.map((step, index) => (
+              <li key={step.title}>
+                <span className="door-step-n" aria-hidden="true">
+                  {index + 1}
+                </span>
+                <h3>{step.title}</h3>
+                <p>{step.detail}</p>
+              </li>
+            ))}
+          </ol>
+        </section>
+      </main>
+      <SiteFoot sub="Sign-in details never leave this server." />
       <Onboarding id="welcome" steps={WELCOME_STEPS} auto={false} />
-    </AuthFrame>
+    </div>
   )
 }
 
@@ -122,8 +136,9 @@ function specimenCode(serial: number): string {
  * Marking a box ticks it. Casting folds the paper in half along its crease,
  * slides it edge-first through the slot, drops it onto the pile inside the
  * clear box and adds one to the count. A receipt then rises in the paper's
- * place: proof the ballot was counted, with nothing about the choice on it. Nothing is sent anywhere. With reduced motion the same three states
- * change instantly.
+ * place: proof the ballot was counted, with nothing about the choice on it.
+ * Nothing is sent anywhere. With reduced motion the same three states change
+ * instantly.
  */
 function SpecimenBallot() {
   const [marked, setMarked] = useState<number | null>(null)
@@ -185,9 +200,9 @@ function SpecimenBallot() {
               <p className="specimen-receipt-note">
                 Your ballot is in the box. This code proves it was counted. It can&rsquo;t show who you chose.
               </p>
-              <button type="button" className="btn-outline btn-block" onClick={again}>
+              <Button block onClick={again}>
                 Mark another ballot
-              </button>
+              </Button>
             </div>
           </div>
         )}
@@ -264,7 +279,9 @@ function SpecimenSheet({
         {SPECIMEN.map((candidate, index) => {
           const content = (
             <>
-              <span className="specimen-tick" aria-hidden="true" />
+              <span className="specimen-tick" aria-hidden="true">
+                <Mark />
+              </span>
               <span className="specimen-name">{candidate.name}</span>
               <span className="specimen-group">{candidate.group}</span>
             </>
@@ -290,11 +307,11 @@ function SpecimenSheet({
       </ul>
       <div className="specimen-foot">
         {live ? (
-          <button type="button" className="btn-primary btn-block" disabled={marked === null} onClick={onCast}>
+          <Button variant="primary" block disabled={marked === null} onClick={onCast}>
             {marked === null ? 'Mark a box to cast' : 'Cast this ballot'}
-          </button>
+          </Button>
         ) : (
-          <span className="btn-primary btn-block">Cast this ballot</span>
+          <span className="btn btn-primary btn-md btn-block">Cast this ballot</span>
         )}
       </div>
     </div>

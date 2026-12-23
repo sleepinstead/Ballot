@@ -12,16 +12,10 @@
  * link without any shared state.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { Icon } from './Icon'
+import { useCallback, useEffect, useState } from 'react'
+import { Button, IconButton, Mark } from './kit'
 
-export type OnboardingArt = 'ballot' | 'table' | 'shield' | 'receipt' | 'nav' | 'command'
-
-export type OnboardingStep = {
-  title: string
-  body: string
-  art: OnboardingArt
-}
+export type OnboardingStep = { title: string; body: string }
 
 const KEY = (id: string) => `ballot.onboarding.${id}.v1`
 const EVENT = 'ballot:onboarding'
@@ -53,73 +47,6 @@ export function replayOnboarding(id: string) {
   window.dispatchEvent(new CustomEvent(EVENT, { detail: id }))
 }
 
-/** Small wireframe illustrations, drawn from the same greys as the app. */
-function Art({ kind }: { kind: OnboardingArt }) {
-  switch (kind) {
-    case 'ballot':
-      return (
-        <div className="ob-art ob-art-ballot" aria-hidden="true">
-          <div className="ob-row"><span className="ob-radio ob-on" /><span className="ob-line ob-w60" /></div>
-          <div className="ob-row"><span className="ob-radio" /><span className="ob-line ob-w45" /></div>
-          <div className="ob-row"><span className="ob-radio" /><span className="ob-line ob-w70" /></div>
-          <span className="ob-pill" />
-        </div>
-      )
-    case 'table':
-      return (
-        <div className="ob-art ob-art-table" aria-hidden="true">
-          {[0, 1, 2, 3].map((r) => (
-            <div className={`ob-row${r === 1 ? ' ob-active' : ''}`} key={r}>
-              <span className="ob-check" />
-              <span className="ob-line ob-w30" />
-              <span className="ob-line ob-w45" />
-            </div>
-          ))}
-        </div>
-      )
-    case 'shield':
-      return (
-        <div className="ob-art ob-art-code" aria-hidden="true">
-          <div className="ob-boxes">
-            {[1, 2, 3, 4, 5, 6].map((n) => (
-              <span key={n} className={`ob-box${n < 5 ? ' ob-filled' : ''}`} />
-            ))}
-          </div>
-          <span className="ob-pill" />
-        </div>
-      )
-    case 'receipt':
-      return (
-        <div className="ob-art ob-art-receipt" aria-hidden="true">
-          <span className="ob-line ob-w45" />
-          <span className="ob-hash" />
-          <span className="ob-line ob-w60" />
-        </div>
-      )
-    case 'nav':
-      return (
-        <div className="ob-art ob-art-nav" aria-hidden="true">
-          <div className="ob-tabs">
-            <span className="ob-tab ob-on" />
-            <span className="ob-tab" />
-            <span className="ob-tab" />
-            <span className="ob-tab" />
-          </div>
-          <div className="ob-row"><span className="ob-line ob-w60" /></div>
-          <div className="ob-row"><span className="ob-line ob-w45" /></div>
-        </div>
-      )
-    case 'command':
-      return (
-        <div className="ob-art ob-art-command" aria-hidden="true">
-          <div className="ob-search"><span className="ob-line ob-w30" /></div>
-          <div className="ob-row ob-active"><span className="ob-line ob-w45" /></div>
-          <div className="ob-row"><span className="ob-line ob-w60" /></div>
-        </div>
-      )
-  }
-}
-
 export function Onboarding({
   id,
   steps,
@@ -134,7 +61,6 @@ export function Onboarding({
 }) {
   const [open, setOpen] = useState(false)
   const [index, setIndex] = useState(0)
-  const nextRef = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
     if (seen(id)) return
@@ -173,44 +99,34 @@ export function Onboarding({
   const last = index === steps.length - 1
 
   return (
-    <aside className="onboarding" role="dialog" aria-label="Getting started" aria-live="polite">
-      <button type="button" className="onboarding-close" aria-label="Skip the tour" onClick={close}>
-        <Icon name="close" />
-      </button>
-      <div className="onboarding-art">
-        <Art kind={step.art} />
+    <aside className="tour" role="dialog" aria-label="Getting started">
+      <div className="tour-head">
+        <span>
+          {index + 1} of {steps.length}
+        </span>
+        <IconButton icon="close" label="Skip the tour" size="sm" onClick={close} />
       </div>
-      <div className="onboarding-body">
-        <p className="onboarding-step">
-          Step {index + 1} of {steps.length}
-        </p>
-        <h2 className="onboarding-title">{step.title}</h2>
-        <p className="onboarding-text">{step.body}</p>
+      <div aria-live="polite">
+        <h2>{step.title}</h2>
+        <p className="tour-text">{step.body}</p>
       </div>
-      <div className="onboarding-foot">
-        <span className="onboarding-dots" aria-hidden="true">
-          {steps.map((_, i) => (
-            <span key={i} className={`onboarding-dot${i === index ? ' on' : ''}`} />
+      <div className="tour-foot">
+        <span className="tour-pips" aria-hidden="true">
+          {steps.map((item, i) => (
+            <span key={item.title} className={i <= index ? 'is-marked' : undefined}>
+              <Mark />
+            </span>
           ))}
         </span>
-        <span className="onboarding-actions">
-          {index > 0 ? (
-            <button type="button" className="onboarding-btn" onClick={() => setIndex(index - 1)}>
+        <span className="tour-actions">
+          {index > 0 && (
+            <Button variant="quiet" size="sm" onClick={() => setIndex(index - 1)}>
               Back
-            </button>
-          ) : (
-            <button type="button" className="onboarding-btn" onClick={close}>
-              Skip
-            </button>
+            </Button>
           )}
-          <button
-            ref={nextRef}
-            type="button"
-            className="onboarding-btn onboarding-btn-primary"
-            onClick={() => (last ? close() : setIndex(index + 1))}
-          >
+          <Button variant="primary" size="sm" onClick={() => (last ? close() : setIndex(index + 1))}>
             {last ? 'Get started' : 'Next'}
-          </button>
+          </Button>
         </span>
       </div>
     </aside>
@@ -219,35 +135,31 @@ export function Onboarding({
 
 export const WELCOME_STEPS: OnboardingStep[] = [
   {
-    art: 'ballot',
     title: 'Welcome to Ballot',
-    body: 'A private workspace for running an election from one machine. Here is the short version.',
+    body: 'It runs a whole election from one machine. Here is the short version.',
   },
   {
-    art: 'table',
     title: 'Organizers set it up',
     body: 'Create an election, add candidates, import the voter roll, then open the poll. Roles decide who may do what.',
   },
   {
-    art: 'shield',
     title: 'Voters verify, then vote',
     body: 'A one-time code confirms who is voting. No account and no password.',
   },
   {
-    art: 'receipt',
-    title: 'Secret by structure',
+    title: 'Your vote stays secret',
     body: 'A ballot is never stored against the person who cast it. The receipt proves it was counted without revealing the choice.',
   },
 ]
 
 export const VOTER_STEPS: OnboardingStep[] = [
-  { art: 'table', title: 'Choose your election', body: 'Only elections you are on the roll for will let you in.' },
-  { art: 'shield', title: 'Verify with a code', body: 'Enter your voter ID and the one-time code sent to you.' },
-  { art: 'receipt', title: 'Vote once, keep the receipt', body: 'Review your choices before casting. The receipt is your proof, and it never shows your vote.' },
+  { title: 'Choose your election', body: 'Only elections you are on the roll for will let you in.' },
+  { title: 'Verify with a code', body: 'Enter your voter ID and the one-time code sent to you.' },
+  { title: 'Vote once, keep the receipt', body: 'Review your choices before casting. The receipt is your proof, and it never shows your vote.' },
 ]
 
 export const ADMIN_STEPS: OnboardingStep[] = [
-  { art: 'nav', title: 'Everything is along the top', body: 'Work with elections, people and results from the tabs. Governance sits to the right.' },
-  { art: 'command', title: 'Jump anywhere', body: 'Press Ctrl or ⌘ + K to search sections and elections from any screen.' },
-  { art: 'receipt', title: 'Every action is recorded', body: 'Sensitive changes ask you to confirm and are written to the audit log with who did them.' },
+  { title: 'Everything is down the side', body: 'Elections, people and results come first. Audit, security and backups sit below them. Each election keeps its own paper colour on every screen.' },
+  { title: 'Jump anywhere', body: 'Press Ctrl or ⌘ + K to search sections and elections from any screen.' },
+  { title: 'Every action is recorded', body: 'Sensitive changes ask you to confirm and are written to the audit log with who did them.' },
 ]

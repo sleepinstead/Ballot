@@ -7,9 +7,9 @@
  * have opposite security postures — one is public, the other is the whole
  * platform's control plane.
  *
- * Layout is the reference frame: a dark navigation rail that never scrolls away,
- * a white top bar carrying only the page's identity and the four things an
- * operator can do from anywhere, and a light working area for everything else.
+ * The sections run down the left and never move. The bar across the top holds what
+ * an operator can do from anywhere: search, alerts, the voter portal and the theme.
+ * The section and the election being worked on are in the address bar.
  *
  * Navigation is filtered by the signed-in role so the interface does not offer
  * what the account cannot do. That is a courtesy only. Every command below is
@@ -23,13 +23,17 @@ import { authApi, electionApi } from '../lib/api'
 import { ROLE_LABELS, roleHas, type Permission } from '../lib/rbac'
 import type { ClientSession } from '../lib/adminTypes'
 import type { ElectionSummary } from '../lib/types'
-import { Alert, Spinner } from '../ui/primitives'
+import { Button, IconButton, LinkButton, Loading, Menu, Notice, PaperChip, SidePanel, useClock } from '../ui/kit'
 import { Icon, initials, type IconName } from '../ui/Icon'
-import { TopBar } from '../ui/Shell'
+import { Brand } from '../ui/Shell'
+import { ThemeToggle } from '../ui/ThemeToggle'
 import { Onboarding, ADMIN_STEPS, replayOnboarding } from '../ui/Onboarding'
 import { CommandPalette, type Command } from './CommandPalette'
-import { ElevationProvider, useElevation } from './control/elevation'
+import { ConfirmProvider } from './control/ConfirmDialog'
+import { ElevationProvider } from './control/elevation'
 import { AdminLogin } from './AdminLogin'
+import { adminHref, go, useAdminRoute } from './route'
+import { CreateElection } from './election/CreateElection'
 import { ElectionWorkspace } from './election/ElectionWorkspace'
 import { AuditLogPanel } from './control/panels/AuditLogPanel'
 import { BackupsPanel } from './control/panels/BackupsPanel'
@@ -57,12 +61,11 @@ type SectionId =
 type NavItem = {
   id: SectionId
   label: string
+  /** What the section is for, shown in the command menu. */
   hint: string
   permission: Permission
-  group: 'operate' | 'govern' | 'account'
+  group: 'operate' | 'govern'
   icon: IconName
-  /** Shown as a red count beside the label, e.g. open security alerts. */
-  count?: (data: AlertCounts) => number
 }
 
 export type AlertCounts = { security: number }
@@ -71,39 +74,21 @@ export type AlertCounts = { security: number }
  * The section list.
  *
  * `permission` is what the signed-in role must hold to see the section at all,
- * which is why an observer's console has three entries and a super
- * administrator's has ten.
+ * which is why an observer's console has four entries and a super administrator's
+ * has ten.
  */
 const NAV: NavItem[] = [
-  { id: 'dashboard', label: 'Overview', hint: 'Platform status right now', permission: 'dashboard.view', group: 'operate', icon: 'gauge' },
-  { id: 'elections', label: 'Elections', hint: 'Create, schedule, run and certify', permission: 'election.view', group: 'operate', icon: 'flag' },
-  { id: 'candidates', label: 'Candidates', hint: 'Ballot options across elections', permission: 'candidate.view', group: 'operate', icon: 'users' },
-  { id: 'voters', label: 'Voters', hint: 'Rolls, eligibility and verification', permission: 'voter.view', group: 'operate', icon: 'user' },
-  { id: 'results', label: 'Results', hint: 'Tallies and certification state', permission: 'results.view', group: 'operate', icon: 'trend' },
-  { id: 'audit', label: 'Audit log', hint: 'Who did what, with outcomes', permission: 'audit.read', group: 'govern', icon: 'audit' },
-  { id: 'security', label: 'Security', hint: 'Events, sessions, approvals, accounts', permission: 'security.read', group: 'govern', icon: 'shield' },
-  { id: 'backups', label: 'Backups', hint: 'Archives, restore and retention', permission: 'backup.view', group: 'govern', icon: 'archive' },
-  { id: 'danger', label: 'Destructive ops', hint: 'Platform reset', permission: 'system.reset', group: 'govern', icon: 'warning' },
-  // Rendered in the rail's own "Your account" group rather than in the two groups
-  // above, but declared here so role filtering and the active-section lookup stay
-  // in one place.
-  { id: 'settings', label: 'Settings', hint: 'Platform configuration and your account', permission: 'settings.view', group: 'account', icon: 'cog' },
+  { id: 'dashboard', label: 'Overview', hint: 'What is happening now', permission: 'dashboard.view', group: 'operate', icon: 'gauge' },
+  { id: 'elections', label: 'Elections', hint: 'Create, schedule, run, certify', permission: 'election.view', group: 'operate', icon: 'ballot' },
+  { id: 'candidates', label: 'Candidates', hint: 'Who is on each ballot', permission: 'candidate.view', group: 'operate', icon: 'users' },
+  { id: 'voters', label: 'Voters', hint: 'Voter lists and eligibility', permission: 'voter.view', group: 'operate', icon: 'user' },
+  { id: 'results', label: 'Results', hint: 'Counts and certification', permission: 'results.view', group: 'operate', icon: 'trend' },
+  { id: 'audit', label: 'Audit log', hint: 'Who did what', permission: 'audit.read', group: 'govern', icon: 'audit' },
+  { id: 'security', label: 'Security', hint: 'Alerts, sessions, approvals, accounts', permission: 'security.read', group: 'govern', icon: 'shield' },
+  { id: 'backups', label: 'Backups', hint: 'Archives and restore', permission: 'backup.view', group: 'govern', icon: 'archive' },
+  { id: 'settings', label: 'Settings', hint: 'This server and your account', permission: 'settings.view', group: 'govern', icon: 'cog' },
+  { id: 'danger', label: 'Reset server', hint: 'Delete everything', permission: 'system.reset', group: 'govern', icon: 'warning' },
 ]
-
-/**
- * The workspace the console is talking to.
- *
- * There is no organisation name in the platform's data model — it is a generic
- * engine that runs any number of elections for any body. Naming a host it does
- * not know about would be a fiction, so the rail names the one thing that is
- * genuinely true and useful: which server these elections live on.
- */
-function useWorkspaceLabel(): { name: string; cycle: string } {
-  return useMemo(() => {
-    const host = window.location.host || 'this server'
-    return { name: host, cycle: `${new Date().getFullYear()} cycle` }
-  }, [])
-}
 
 export function AdminApp({
   serverOffsetMs,
@@ -122,19 +107,28 @@ export function AdminApp({
   onChanged: () => void
 }) {
   if (needsBootstrap || !session) {
-    return <AdminLogin needsBootstrap={needsBootstrap} elections={publicElections} onAuthenticated={onSessionChange} />
+    return (
+      <AdminLogin
+        needsBootstrap={needsBootstrap}
+        elections={publicElections}
+        serverOffsetMs={serverOffsetMs}
+        onAuthenticated={onSessionChange}
+      />
+    )
   }
   return (
     <ElevationProvider>
-      <ControlCentre
-        serverOffsetMs={serverOffsetMs}
-        session={session}
-        onSignOut={() => {
-          onSessionChange(null)
-          onChanged()
-        }}
-        onChanged={onChanged}
-      />
+      <ConfirmProvider>
+        <ControlCentre
+          serverOffsetMs={serverOffsetMs}
+          session={session}
+          onSignOut={() => {
+            onSessionChange(null)
+            onChanged()
+          }}
+          onChanged={onChanged}
+        />
+      </ConfirmProvider>
     </ElevationProvider>
   )
 }
@@ -150,26 +144,18 @@ function ControlCentre({
   onSignOut: () => void
   onChanged: () => void
 }) {
-  const { busy } = useElevation()
   const role = session.admin.role
-  const workspace = useWorkspaceLabel()
-  const [section, setSection] = useState<SectionId>('dashboard')
+  const route = useAdminRoute()
   const [elections, setElections] = useState<ElectionSummary[] | null>(null)
-  const [workspaceId, setWorkspaceId] = useState<string | null>(null)
   const [focusElectionId, setFocusElectionId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [paletteOpen, setPaletteOpen] = useState(false)
-  const [userOpen, setUserOpen] = useState(false)
-  const userMenuRef = useRef<HTMLDivElement>(null)
-  const [countdown, setCountdown] = useState(0)
-  const [alerts, setAlerts] = useState<AlertCounts>({ security: 0 })
+  const [navOpen, setNavOpen] = useState(false)
+  const [alerts, setAlerts] = useState<AlertCounts | null>(null)
 
   const allowed = useMemo(() => NAV.filter((item) => roleHas(role, item.permission)), [role])
-  const current = allowed.find((item) => item.id === section) ?? allowed[0]
-  const canAccess = useCallback(
-    (target: string) => allowed.some((item) => item.id === target),
-    [allowed],
-  )
+  const current = allowed.find((item) => item.id === route.section) ?? allowed[0]
+  const canAccess = useCallback((target: string) => allowed.some((item) => item.id === target), [allowed])
 
   const loadElections = useCallback(async () => {
     const result = await electionApi.list(true)
@@ -184,33 +170,31 @@ function ControlCentre({
   useEffect(() => {
     void loadElections()
   }, [loadElections])
-  // Keep the session lifetime visible. A console that silently expires mid-task
-  // is worse than one that says how long is left.
+
+  // The election last looked at follows the operator between Candidates, Voters
+  // and Results, so they pick it once.
   useEffect(() => {
-    const tick = () => setCountdown(Math.max(0, Math.round((Date.parse(session.expires_at) - (Date.now() + serverOffsetMs)) / 1000)))
-    tick()
-    const interval = setInterval(tick, 1000)
-    return () => clearInterval(interval)
-  }, [session.expires_at, serverOffsetMs])
+    if (route.id && route.id !== 'new') setFocusElectionId(route.id)
+  }, [route.id])
+
+  // Each section, and each election, starts at its top.
+  const place = current?.id === 'elections' ? `elections/${route.id ?? ''}` : current?.id
+  const lastPlace = useRef(place)
+  useEffect(() => {
+    if (lastPlace.current === place) return
+    lastPlace.current = place
+    window.scrollTo(0, 0)
+  }, [place])
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault()
-        setPaletteOpen((open) => !open)
-      } else if (event.key === 'Escape') {
-        setUserOpen(false)
+        setPaletteOpen(true)
       }
     }
-    const onDown = (event: MouseEvent) => {
-      if (userMenuRef.current && !userMenuRef.current.contains(event.target as Node)) setUserOpen(false)
-    }
     window.addEventListener('keydown', onKey)
-    window.addEventListener('mousedown', onDown)
-    return () => {
-      window.removeEventListener('keydown', onKey)
-      window.removeEventListener('mousedown', onDown)
-    }
+    return () => window.removeEventListener('keydown', onKey)
   }, [])
 
   const refresh = useCallback(async () => {
@@ -223,25 +207,16 @@ function ControlCentre({
     onSignOut()
   }
 
-  const openWorkspace = (electionId: string) => {
-    window.scrollTo(0, 0)
-    setWorkspaceId(electionId)
-    setFocusElectionId(electionId)
-  }
-
   const navigate = (target: string, electionId?: string) => {
-    window.scrollTo(0, 0)
-    setWorkspaceId(null)
-    if (electionId) setFocusElectionId(electionId)
-    const item = allowed.find((entry) => entry.id === target)
-    if (item) setSection(item.id)
+    if (canAccess(target)) go(target, electionId)
+  }
+  const openWorkspace = (electionId: string) => go('elections', electionId)
+  const focusOn = (section: SectionId) => (electionId: string | null) => {
+    setFocusElectionId(electionId)
+    go(section, electionId)
   }
 
-  // A failed election read must not tear down the console. The shell stays, the
-  // error is shown with a way to retry, and the panels keep whatever they had.
-  // An open election workspace renders inside the console frame, so the top bar,
-  // search and section tabs stay in reach while an officer works on one election.
-  const inWorkspace = Boolean(workspaceId && elections)
+  const running = (elections ?? []).filter((item) => item.effective_status === 'open' || item.effective_status === 'paused')
 
   const commands: Command[] = [
     ...allowed.map((item) => ({
@@ -255,205 +230,283 @@ function ControlCentre({
     ...(elections ?? []).slice(0, 12).map((election) => ({
       id: `election-${election.id}`,
       label: election.title,
-      hint: 'Open workspace',
       group: 'Elections' as const,
-      icon: 'flag' as IconName,
+      icon: 'ballot' as IconName,
+      electionId: election.id,
       run: () => openWorkspace(election.id),
     })),
-    { id: 'portal', label: 'Open voter portal', group: 'Actions', icon: 'vote', run: () => { window.location.hash = '#/vote' } },
+    { id: 'portal', label: 'Open the voter portal', group: 'Actions', icon: 'vote', run: () => { window.location.hash = '#/vote' } },
     { id: 'tour', label: 'Take the tour', group: 'Actions', icon: 'sparkle', run: () => replayOnboarding('admin') },
     { id: 'signout', label: 'Sign out', group: 'Actions', icon: 'logout', run: () => void signOut() },
   ]
 
-  const activeId = inWorkspace ? 'elections' : current?.id
-  const primary = allowed.filter((item) => item.group === 'operate')
-  const secondary = allowed.filter((item) => item.group !== 'operate')
+  const nav = (
+    <SideNav
+      allowed={allowed}
+      current={current?.id}
+      openElectionId={current?.id === 'elections' ? route.id : null}
+      alerts={alerts?.security ?? 0}
+      running={running}
+      session={session}
+      serverOffsetMs={serverOffsetMs}
+      onSettings={canAccess('settings') ? () => navigate('settings') : undefined}
+      onSignOut={() => void signOut()}
+      onFollow={() => setNavOpen(false)}
+    />
+  )
 
-  const tab = (item: NavItem) => {
-    const count = item.count ? item.count(alerts) : 0
-    return (
-      <button
-        key={item.id}
-        type="button"
-        className={`control-tab${activeId === item.id ? ' active' : ''}${item.id === 'danger' ? ' control-tab-danger' : ''}`}
-        aria-current={activeId === item.id ? 'page' : undefined}
-        onClick={() => navigate(item.id)}
-      >
-        {item.label}
-        {count > 0 && <span className="control-nav-count">{count}</span>}
-      </button>
-    )
-  }
+  const inElections = current?.id === 'elections'
+  const canCreate = roleHas(role, 'election.create')
 
   return (
-    <div className="control-shell">
-      <a className="skip-link" href="#control-main">
+    <div className="console">
+      <a
+        className="skip-link"
+        href="#console-main"
+        onClick={(event) => {
+          // The hash is the route, so the skip link moves focus itself.
+          event.preventDefault()
+          document.getElementById('console-main')?.focus()
+        }}
+      >
         Skip to content
       </a>
 
-      <TopBar
-        area="admin"
-        center={
-          <button type="button" className="control-search" onClick={() => setPaletteOpen(true)} aria-label="Open command menu">
-            <Icon name="search" />
-            <span className="control-search-text">Search or jump to…</span>
-            <kbd>{typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K'}</kbd>
-          </button>
-        }
-        actions={
-          <button
-            type="button"
-            className="btn-icon"
-            aria-label={alerts.security > 0 ? `Alerts: ${alerts.security} need review` : 'Alerts'}
-            onClick={() => (alerts.security > 0 ? navigate('security') : navigate('audit'))}
-          >
-            <Icon name="bell" />
-            {alerts.security > 0 && <span className="control-alert-dot" aria-hidden="true" />}
-          </button>
-        }
-        account={
-          <div className="user-menu" ref={userMenuRef}>
-            <button
-              type="button"
-              className="user-menu-trigger"
-              aria-haspopup="menu"
-              aria-expanded={userOpen}
-              aria-label="Account menu"
-              onClick={() => setUserOpen((open) => !open)}
-            >
-              <span className="user-avatar" aria-hidden="true">{initials(session.admin.display_name)}</span>
-            </button>
-            {userOpen && (
-              <div className="user-menu-panel" role="menu">
-                <div className="user-menu-head">
-                  <span className="user-menu-name">{session.admin.display_name}</span>
-                  <span className="user-menu-role">{ROLE_LABELS[role]}</span>
-                  <span className="user-menu-meta">
-                    <span className={`control-identity-dot${busy ? ' control-identity-busy' : ''}`} aria-hidden="true" />
-                    {session.admin.mfa_enabled ? 'Two-step sign-in on' : 'Password only'}, session ends in{' '}
-                    {formatCountdownSeconds(countdown)}
-                  </span>
-                  <span className="user-menu-meta">Server {workspace.name}</span>
-                </div>
-                {allowed.some((item) => item.id === 'settings') && (
-                  <button type="button" role="menuitem" className="user-menu-item" onClick={() => { setUserOpen(false); navigate('settings') }}>
-                    <Icon name="cog" /> Settings
-                  </button>
-                )}
-                <button type="button" role="menuitem" className="user-menu-item" onClick={() => { setUserOpen(false); replayOnboarding('admin') }}>
-                  <Icon name="sparkle" /> Take the tour
-                </button>
-                <button type="button" role="menuitem" className="user-menu-item" onClick={() => void signOut()}>
-                  <Icon name="logout" /> Sign out
-                </button>
-              </div>
-            )}
-          </div>
-        }
-      >
-        <nav className="control-tabs" aria-label="Administration sections">
-          <div className="control-tabs-inner">
-            {primary.map(tab)}
-            {secondary.length > 0 && <span className="control-tabs-rule" aria-hidden="true" />}
-            {secondary.filter((item) => item.id !== 'settings').map(tab)}
-            {secondary.filter((item) => item.id === 'settings').map(tab)}
-          </div>
-        </nav>
-      </TopBar>
+      <aside className="side">{nav}</aside>
+      {navOpen && (
+        <SidePanel side="left" label="Navigation" onClose={() => setNavOpen(false)}>
+          {nav}
+        </SidePanel>
+      )}
+
+      <header className="console-bar">
+        <IconButton className="console-menu" icon="menu" label="Open navigation" onClick={() => setNavOpen(true)} />
+        <button type="button" className="console-search" onClick={() => setPaletteOpen(true)}>
+          <Icon name="search" />
+          <span>Search or jump to</span>
+          <kbd>{/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K'}</kbd>
+        </button>
+        <div className="console-bar-end">
+          <LinkButton variant="quiet" href="#/vote" iconEnd="arrow-up-right" className="console-portal">
+            Voter portal
+          </LinkButton>
+          <IconButton
+            icon="bell"
+            label={!alerts ? 'Alerts' : alerts.security > 0 ? `${alerts.security} security alerts to review` : 'No security alerts'}
+            data-alert={(alerts?.security ?? 0) > 0 || undefined}
+            onClick={() => navigate(canAccess('security') ? 'security' : 'audit')}
+          />
+          <ThemeToggle />
+        </div>
+      </header>
 
       {paletteOpen && <CommandPalette commands={commands} onClose={() => setPaletteOpen(false)} />}
       <Onboarding id="admin" steps={ADMIN_STEPS} />
 
-      <div className="control-region">
-        <main id="control-main" className="control-main">
-          {inWorkspace && workspaceId ? (
-            <ElectionWorkspace
-              electionId={workspaceId}
-              serverOffsetMs={serverOffsetMs}
-              onChanged={refresh}
-              onBack={() => {
-                setWorkspaceId(null)
-                void loadElections()
-              }}
-            />
-          ) : (
-          <>
-          {error && (
-            <div className="control-body control-flash">
-              <Alert tone="error">
-                {error}{' '}
-                <button type="button" className="link-button" onClick={() => void loadElections()}>
-                  Retry
-                </button>
-              </Alert>
-            </div>
-          )}
-          {!elections && !error && <Spinner label="Opening the control centre…" />}
+      <main id="console-main" className="console-main" tabIndex={-1} key={place}>
+        {error && (
+          <Notice tone="stop" action={<Button size="sm" onClick={() => void loadElections()}>Try again</Button>}>
+            {error}
+          </Notice>
+        )}
+        {!elections && !error && ['candidates', 'voters', 'results', 'audit'].includes(current?.id ?? '') && <Loading label="Opening the console…" />}
 
-          {current?.id === 'dashboard' && (
-            <DashboardPanel
-              onNavigate={navigate}
-              canAccess={canAccess}
-              serverOffsetMs={serverOffsetMs}
-              onOpenWorkspace={openWorkspace}
-              onAlertCounts={setAlerts}
-            />
-          )}
+        {current?.id === 'dashboard' && (
+          <DashboardPanel
+            canAccess={canAccess}
+            canCreate={canCreate}
+            serverOffsetMs={serverOffsetMs}
+            onAlertCounts={setAlerts}
+          />
+        )}
 
-          {current?.id === 'elections' && (
-            <ElectionsPanel
-              serverOffsetMs={serverOffsetMs}
-              onOpenWorkspace={openWorkspace}
-              onChanged={refresh}
-            />
-          )}
+        {inElections && route.id === 'new' && canCreate && (
+          <CreateElection
+            onCancel={() => go('elections')}
+            onCreated={(election) => {
+              void refresh()
+              openWorkspace(election.id)
+            }}
+          />
+        )}
+        {inElections && route.id && route.id !== 'new' && (
+          <ElectionWorkspace
+            electionId={route.id}
+            tab={route.tab}
+            role={role}
+            serverOffsetMs={serverOffsetMs}
+            onChanged={refresh}
+          />
+        )}
+        {inElections && !route.id && (
+          <ElectionsPanel
+            role={role}
+            serverOffsetMs={serverOffsetMs}
+            onOpenWorkspace={openWorkspace}
+            onChanged={refresh}
+          />
+        )}
 
-          {/* Sections that read the election list wait for it, so they are only
-              mounted once there is something to show. */}
-          {elections && current?.id === 'candidates' && (
-            <CandidatesPanel
-              role={role}
-              elections={elections}
-              selectedElectionId={focusElectionId}
-              onSelectElection={setFocusElectionId}
-              onChanged={refresh}
-            />
-          )}
-
-          {elections && current?.id === 'voters' && (
-            <VotersPanel
-              role={role}
-              elections={elections}
-              selectedElectionId={focusElectionId}
-              onSelectElection={setFocusElectionId}
-              onChanged={refresh}
-            />
-          )}
-
-          {elections && current?.id === 'results' && (
-            <ResultsPanel
-              role={role}
-              elections={elections}
-              selectedElectionId={focusElectionId}
-              onSelectElection={setFocusElectionId}
-              serverOffsetMs={serverOffsetMs}
-            />
-          )}
-
-          {elections && current?.id === 'audit' && <AuditLogPanel elections={elections} />}
-
-          {current?.id === 'security' && <SecurityPanel role={role} adminId={session.admin.id} />}
-
-          {current?.id === 'backups' && <BackupsPanel role={role} />}
-
-          {current?.id === 'settings' && <SettingsPanel role={role} session={session} onChanged={refresh} />}
-
-          {current?.id === 'danger' && <DangerPanel role={role} onChanged={refresh} />}
-          </>
-          )}
-        </main>
-      </div>
+        {/* Sections that read the election list wait for it, so they are only
+            mounted once there is something to show. */}
+        {elections && current?.id === 'candidates' && (
+          <CandidatesPanel
+            role={role}
+            elections={elections}
+            selectedElectionId={focusElectionId}
+            onSelectElection={focusOn('candidates')}
+            onChanged={refresh}
+          />
+        )}
+        {elections && current?.id === 'voters' && (
+          <VotersPanel
+            role={role}
+            elections={elections}
+            selectedElectionId={focusElectionId}
+            onSelectElection={focusOn('voters')}
+            onChanged={refresh}
+          />
+        )}
+        {elections && current?.id === 'results' && (
+          <ResultsPanel elections={elections} selectedElectionId={focusElectionId} />
+        )}
+        {elections && current?.id === 'audit' && <AuditLogPanel elections={elections} />}
+        {current?.id === 'security' && <SecurityPanel role={role} adminId={session.admin.id} onAlertCounts={setAlerts} />}
+        {current?.id === 'backups' && <BackupsPanel role={role} />}
+        {current?.id === 'settings' && <SettingsPanel role={role} session={session} onChanged={refresh} />}
+        {current?.id === 'danger' && <DangerPanel role={role} onChanged={refresh} />}
+      </main>
     </div>
+  )
+}
+
+/* --------------------------------------------------------------- the side --- */
+
+function SideNav({
+  allowed,
+  current,
+  openElectionId,
+  alerts,
+  running,
+  session,
+  serverOffsetMs,
+  onSettings,
+  onSignOut,
+  onFollow,
+}: {
+  allowed: NavItem[]
+  current?: SectionId
+  openElectionId: string | null
+  alerts: number
+  running: ElectionSummary[]
+  session: ClientSession
+  serverOffsetMs: number
+  onSettings?: () => void
+  onSignOut: () => void
+  /** Runs when a link is followed, so the mobile panel can close. */
+  onFollow: () => void
+}) {
+  const link = (item: NavItem) => (
+    <li key={item.id}>
+      <a
+        className="side-link"
+        href={adminHref(item.id)}
+        aria-current={current === item.id && !(item.id === 'elections' && openElectionId) ? 'page' : undefined}
+        data-within={current === item.id || undefined}
+        data-tone={item.id === 'danger' ? 'danger' : undefined}
+        onClick={onFollow}
+      >
+        <Icon name={item.icon} />
+        {item.label}
+        {item.id === 'security' && alerts > 0 && (
+          <span className="tab-count" data-alert>
+            {alerts}
+            <span className="sr-only"> alerts</span>
+          </span>
+        )}
+      </a>
+    </li>
+  )
+
+  const govern = allowed.filter((item) => item.group === 'govern')
+  return (
+    <div className="side-inner">
+      <Brand />
+      <nav className="side-nav" aria-label="Console sections">
+        <ul>{allowed.filter((item) => item.group === 'operate').map(link)}</ul>
+        {govern.length > 0 && <ul>{govern.map(link)}</ul>}
+        {running.length > 0 && allowed.some((item) => item.id === 'elections') && (
+          <div className="side-running">
+            <h2>Voting now</h2>
+            <ul>
+              {running.slice(0, 5).map((election) => (
+                <li key={election.id}>
+                  <a
+                    className="side-link"
+                    href={adminHref('elections', election.id)}
+                    aria-current={openElectionId === election.id ? 'page' : undefined}
+                    onClick={onFollow}
+                  >
+                    <PaperChip electionId={election.id} />
+                    <span className="side-link-text">{election.title}</span>
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </nav>
+      <Menu
+        side="top"
+        align="start"
+        header={<AccountFacts session={session} serverOffsetMs={serverOffsetMs} />}
+        items={[
+          onSettings && { label: 'Settings', icon: 'cog', onSelect: onSettings },
+          { label: 'Take the tour', icon: 'sparkle', onSelect: () => replayOnboarding('admin') },
+          'rule',
+          { label: 'Sign out', icon: 'logout', onSelect: onSignOut },
+        ]}
+        trigger={
+          <button type="button" className="side-account">
+            <span className="avatar" aria-hidden="true">
+              {initials(session.admin.display_name)}
+            </span>
+            <span className="side-account-text">
+              <strong>{session.admin.display_name}</strong>
+              <span>{ROLE_LABELS[session.admin.role]}</span>
+            </span>
+            <Icon name="chevrons" size={15} />
+          </button>
+        }
+      />
+    </div>
+  )
+}
+
+/**
+ * The session, in the account menu.
+ *
+ * It counts down in here because a console that silently expires mid-task is worse
+ * than one that says how long is left.
+ */
+function AccountFacts({ session, serverOffsetMs }: { session: ClientSession; serverOffsetMs: number }) {
+  const now = useClock(serverOffsetMs)
+  const left = Math.max(0, Math.round((Date.parse(session.expires_at) - now) / 1000))
+  return (
+    <dl className="account-facts">
+      <div>
+        <dt>Session ends in</dt>
+        <dd className="num">{formatCountdownSeconds(left)}</dd>
+      </div>
+      <div>
+        <dt>Two-step sign-in</dt>
+        <dd>{session.admin.mfa_enabled ? 'On' : 'Off'}</dd>
+      </div>
+      <div>
+        <dt>Server</dt>
+        <dd>{window.location.host}</dd>
+      </div>
+    </dl>
   )
 }
 

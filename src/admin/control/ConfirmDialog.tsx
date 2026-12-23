@@ -1,19 +1,21 @@
 /**
  * Confirmation for destructive and irreversible operations.
  *
- * Two strengths, chosen by how bad a mistake is:
+ * Two strengths, chosen by how bad a mistake is: one press for something that can
+ * be undone, and typing a word for something that destroys records, where a stray
+ * press must not be enough.
  *
- * - a warning dialog for a single click on a reversible action
- * - a typed confirmation for anything that destroys records, where a stray
- *   click must not be enough
+ * `useConfirm()` returns a function, so a panel reads as a sentence:
  *
- * Both spell out what will happen, what will not be recoverable, and what the
- * server records. Neither is an authorisation: the server independently demands
- * elevation and audit entry for every action that can be confirmed here.
+ *     const answer = await confirm({ title, body, confirmLabel })
+ *     if (!answer) return
+ *
+ * Nothing here is an authorisation. The server demands its own proof and writes an
+ * audit entry for every action that can be confirmed here.
  */
 
-import { useState, type ReactNode } from 'react'
-import { Alert, Modal } from '../../ui/primitives'
+import { createContext, useCallback, useContext, useRef, useState, type ReactNode } from 'react'
+import { Dialog, DialogClose, Field, Notice, TextArea, TextInput } from '../../ui/kit'
 
 export type ConfirmOptions = {
   title: string
@@ -21,109 +23,91 @@ export type ConfirmOptions = {
   body: ReactNode
   confirmLabel: string
   tone?: 'default' | 'danger'
-  /**
-   * When set, the operator must type this exact text to enable the button. Use
-   * for irreversible operations.
-   */
+  /** The operator must type this exact text to enable the button. */
   requireTyped?: string
-  /**
-   * When set, the operator must supply a reason, which is handed to the server
-   * and written to the audit trail. Used where a decision needs a defensible
-   * explanation, such as disqualifying an option.
-   */
+  /** Asks for a reason, which the server writes to the audit trail. */
   reason?: { label: string; hint?: string; required?: boolean }
-  /** Extra line under the body, e.g. the audit record that will be written. */
   footnote?: ReactNode
 }
 
-export function ConfirmDialog({
-  options,
-  busy,
-  onConfirm,
-  onCancel,
-}: {
-  options: ConfirmOptions
-  busy?: boolean
-  onConfirm: (reason?: string) => void
-  onCancel: () => void
-}) {
-  const [typed, setTyped] = useState('')
-  const [reason, setReason] = useState('')
-  const danger = options.tone !== 'default'
-  const typedOk = !options.requireTyped || typed.trim() === options.requireTyped
-  const reasonOk = !options.reason?.required || reason.trim().length > 0
-  const satisfied = typedOk && reasonOk
+export type ConfirmAnswer = { reason?: string }
+type Ask = (options: ConfirmOptions) => Promise<ConfirmAnswer | null>
+
+const ConfirmContext = createContext<Ask | null>(null)
+
+export function useConfirm(): Ask {
+  const ask = useContext(ConfirmContext)
+  if (!ask) throw new Error('useConfirm must be used inside a ConfirmProvider')
+  return ask
+}
+
+export function ConfirmProvider({ children }: { children: ReactNode }) {
+  const [pending, setPending] = useState<{ options: ConfirmOptions; settle: (answer: ConfirmAnswer | null) => void } | null>(null)
+
+  const ask = useCallback<Ask>((options) => new Promise((resolve) => setPending({ options, settle: resolve })), [])
 
   return (
-    <Modal
-      title={options.title}
-      onClose={onCancel}
-      footer={
-        <>
-          <button type="button" className="btn-cancel" onClick={onCancel}>
-            Cancel
-          </button>
-          <button
-            type="button"
-            className={danger ? 'btn-confirm btn-confirm-danger' : 'btn-confirm'}
-            disabled={!satisfied || busy}
-            onClick={() => onConfirm(reason.trim() || undefined)}
-          >
-            {busy ? 'Working…' : options.confirmLabel}
-          </button>
-        </>
-      }
-    >
-      <div className="confirm-body">{options.body}</div>
-      {danger && (
-        <Alert tone="warn">
-          This cannot be undone from the interface. Anything already recorded stays recorded.
-        </Alert>
+    <ConfirmContext.Provider value={ask}>
+      {children}
+      {pending && (
+        <ConfirmDialog
+          options={pending.options}
+          onSettled={(answer) => {
+            setPending(null)
+            pending.settle(answer)
+          }}
+        />
       )}
-      {options.reason && (
-        <div className="confirm-typed">
-          <label className="confirm-typed-label" htmlFor="confirm-reason">
-            {options.reason.label}
-          </label>
-          <textarea
-            id="confirm-reason"
-            rows={2}
-            value={reason}
-            maxLength={400}
-            onChange={(event) => setReason(event.target.value)}
-            placeholder={options.reason.hint}
-          />
-        </div>
-      )}
-      {options.requireTyped && (
-        <div className="confirm-typed">
-          <label className="confirm-typed-label" htmlFor="confirm-typed">
-            Type <code>{options.requireTyped}</code> to continue
-          </label>
-          <input
-            id="confirm-typed"
-            className="data"
-            autoComplete="off"
-            spellCheck={false}
-            value={typed}
-            onChange={(event) => setTyped(event.target.value)}
-          />
-        </div>
-      )}
-      {options.footnote && <p className="preview-footnote">{options.footnote}</p>}
-    </Modal>
+    </ConfirmContext.Provider>
   )
 }
 
-/**
- * Small wrapper so a panel can hold one pending confirmation at a time without
- * repeating the null checks in its render path.
- */
-export function useConfirm() {
-  const [options, setOptions] = useState<ConfirmOptions | null>(null)
-  return {
-    options,
-    ask: setOptions,
-    close: () => setOptions(null),
-  }
+function ConfirmDialog({ options, onSettled }: { options: ConfirmOptions; onSettled: (answer: ConfirmAnswer | null) => void }) {
+  const [typed, setTyped] = useState('')
+  const [reason, setReason] = useState('')
+  const answer = useRef<ConfirmAnswer | null>(null)
+  const danger = options.tone === 'danger'
+  const ready =
+    (!options.requireTyped || typed.trim() === options.requireTyped) &&
+    (!options.reason?.required || reason.trim().length > 0)
+
+  return (
+    <Dialog
+      title={options.title}
+      onClose={() => onSettled(answer.current)}
+      footer={
+        <>
+          <DialogClose>Cancel</DialogClose>
+          <DialogClose
+            variant={danger ? 'danger' : 'primary'}
+            disabled={!ready}
+            onClick={() => {
+              answer.current = { reason: reason.trim() || undefined }
+            }}
+          >
+            {options.confirmLabel}
+          </DialogClose>
+        </>
+      }
+    >
+      <div className="prose">{options.body}</div>
+      {options.reason && (
+        <Field label={options.reason.label} hint={options.reason.hint} optional={!options.reason.required}>
+          <TextArea rows={2} maxLength={400} value={reason} onChange={(event) => setReason(event.target.value)} />
+        </Field>
+      )}
+      {options.requireTyped && (
+        <Field
+          label={
+            <>
+              Type <code>{options.requireTyped}</code> to continue
+            </>
+          }
+        >
+          <TextInput autoComplete="off" spellCheck={false} value={typed} onChange={(event) => setTyped(event.target.value)} />
+        </Field>
+      )}
+      {options.footnote && (danger ? <Notice tone="stop">{options.footnote}</Notice> : <p className="muted">{options.footnote}</p>)}
+    </Dialog>
+  )
 }

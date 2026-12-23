@@ -1,291 +1,313 @@
 /**
- * Voter roll management.
+ * Who may vote in one election.
  *
- * The roll is per election, which is what lets one server host a university
- * election, a club election and a departmental election without any of them
- * colliding. Bulk paste accepts the same field names the API uses.
+ * Used by the Voters section and by an election's own Voters tab. It holds the
+ * most sensitive data in the product, names and contact details, so it shows only
+ * what the server released to this role and says so when something is withheld.
+ * It reports who has voted, never what they chose. No screen can show that,
+ * because the server doesn't store it.
  */
 
 import { useState } from 'react'
-import { electionApi, type RollVoterInput } from '../../lib/api'
+import { electionApi } from '../../lib/api'
+import { roleHas, type AdminRole } from '../../lib/rbac'
 import type { ElectionSummary, RedactedRollVoter } from '../../lib/types'
-import { Alert, EmptyState, Field, Modal } from '../../ui/primitives'
-
-const TEMPLATE = `voter_id, full_name, phone, email, external_ref
-STU-2026-0100, Sample Student, 9876500000, sample.student@example.com, Computer Science`
-
-function parseCsv(text: string): RollVoterInput[] {
-  const lines = text
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0)
-  if (lines.length === 0) throw new Error('Nothing to import.')
-
-  const header = lines[0].toLowerCase().includes('voter_id')
-  const rows = header ? lines.slice(1) : lines
-  if (rows.length === 0) throw new Error('The header row is present but there are no voter rows.')
-
-  return rows.map((line, index) => {
-    const cells = line.split(',').map((cell) => cell.trim())
-    if (cells.length < 2) throw new Error(`Line ${index + 1}: expected at least an identifier and a name.`)
-    return {
-      voter_id: cells[0],
-      full_name: cells[1],
-      phone: cells[2] ?? '',
-      email: cells[3] ?? '',
-      // Any trailing columns from an older list — which used to carry passcodes —
-      // are ignored rather than rejected, so an existing export still imports.
-      external_ref: cells[4] ?? '',
-    }
-  })
-}
+import {
+  Badge, Button, Dialog, DialogClose, Field, FieldRow, Notice, Sheet, Stat, Stats, TextInput, toast,
+} from '../../ui/kit'
+import { useConfirm } from '../control/ConfirmDialog'
+import { DataTable, type Column } from '../control/DataTable'
+import { useElevation, type ElevationOutcome } from '../control/elevation'
+import { plural } from '../control/shared'
+import { RollImport } from './RollImport'
+import { lockReason } from './transitions'
 
 export function RollPanel({
+  role,
   election,
   roll,
   onChanged,
 }: {
+  role: AdminRole
   election: ElectionSummary
   roll: RedactedRollVoter[]
-  onChanged: () => Promise<void> | void
+  onChanged: () => void
 }) {
-  const [importing, setImporting] = useState(false)
-  const [bulk, setBulk] = useState('')
-  const [single, setSingle] = useState<Partial<RollVoterInput>>({})
+  const { run } = useElevation()
+  const confirm = useConfirm()
+  const [selected, setSelected] = useState<number[]>([])
+  const [open, setOpen] = useState<'import' | 'add' | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  const mayManage = roleHas(role, 'voter.manage')
+  const canManage = mayManage && election.edits_allowed
+  const canImport = roleHas(role, 'voter.import') && election.edits_allowed
+  const seesNames = roleHas(role, 'voter.view_pii')
+  const idLabel = election.eligibility.identifierLabel || 'Voter ID'
+  const eligible = roll.filter((voter) => voter.is_eligible === 1).length
+  const voted = roll.filter((voter) => voter.has_voted === 1).length
+  const unreachable = roll.filter((voter) => !canReach(voter, election)).length
+
+  const finish = <T,>(outcome: ElevationOutcome<T>, message: (value: T) => string) => {
+    if (outcome.status === 'failed') setError(outcome.error)
+    if (outcome.status !== 'done') return
+    setError(null)
+    toast.success(message(outcome.value))
+    setSelected([])
+    onChanged()
+  }
+
+  const setEligibility = async (next: boolean) => {
+    const people = plural(selected.length, 'voter')
+    const answer = await confirm(
+      next
+        ? {
+            title: `Allow ${people} to vote?`,
+            confirmLabel: 'Allow to vote',
+            body: <p>They will be able to sign in and vote in {election.title}.</p>,
+          }
+        : {
+            title: `Exclude ${people}?`,
+            confirmLabel: 'Exclude',
+            tone: 'danger',
+            body: <p>They stay on the list, but are refused if they try to vote in {election.title}. Votes already cast still count.</p>,
+          },
+    )
+    if (!answer) return
+    finish(
+      await run({ permission: 'voter.manage' }, () => electionApi.setVoterEligibility(election.id, selected, next)),
+      (value) => `${plural(value.updated, 'voter')} ${next ? 'can vote' : 'excluded'}`,
+    )
+  }
+
+  const removeSelected = async () => {
+    const answer = await confirm({
+      title: `Remove ${plural(selected.length, 'voter')}?`,
+      confirmLabel: 'Remove from list',
+      tone: 'danger',
+      requireTyped: 'REMOVE',
+      body: <p>Their names and contact details are deleted from {election.title}. A vote already cast stays in the count.</p>,
+    })
+    if (!answer) return
+    finish(
+      await run({ permission: 'voter.manage' }, () => electionApi.removeVoters(election.id, selected)),
+      (value) => `${plural(value.removed, 'voter')} removed`,
+    )
+  }
+
+  const columns: Column<RedactedRollVoter>[] = [
+    { key: 'voter_id', header: idLabel, render: (voter) => <strong className="num">{voter.voter_id}</strong> },
+    {
+      key: 'full_name',
+      header: 'Name',
+      render: (voter) => voter.full_name || <span className="muted">Hidden</span>,
+    },
+    { key: 'external_ref', header: election.eligibility.groupLabel || 'Group', secondary: true },
+    {
+      key: 'contact',
+      header: 'Contact',
+      secondary: true,
+      sortable: false,
+      render: (voter) =>
+        voter.phone || voter.email ? (
+          <span className="cell-lines">
+            <span className="num">{voter.phone || 'No phone'}</span>
+            <span className="muted">{voter.email || 'No email'}</span>
+          </span>
+        ) : (
+          <span className="muted">{voter.can_verify_by_phone || voter.can_verify_by_email ? 'Hidden' : 'None'}</span>
+        ),
+    },
+    {
+      key: 'codes',
+      header: 'Codes go to',
+      secondary: true,
+      value: (voter) => channels(voter),
+      render: (voter) =>
+        canReach(voter, election) ? channels(voter) || <span className="muted">Not needed</span> : <Badge tone="stop">{channels(voter) ? `${channels(voter)} only` : 'No contact'}</Badge>,
+    },
+    {
+      key: 'is_eligible',
+      header: 'May vote',
+      render: (voter) => (voter.is_eligible ? 'Yes' : <Badge tone="hold">Excluded</Badge>),
+    },
+    {
+      key: 'has_voted',
+      header: 'Voted',
+      render: (voter) => (voter.has_voted ? <Badge tone="open">Voted</Badge> : <span className="muted">Not yet</span>),
+    },
+  ]
+
+  const actions = canImport && (
+    <>
+      <Button icon="plus" onClick={() => setOpen('add')}>Add voter</Button>
+      <Button variant="primary" icon="upload" onClick={() => setOpen('import')}>Import voters</Button>
+    </>
+  )
+
+  return (
+    <div className="stack">
+      <Stats>
+        <Stat label="On the list" value={roll.length.toLocaleString('en-US')} />
+        <Stat label="May vote" value={eligible.toLocaleString('en-US')} sub={roll.length > eligible ? `${roll.length - eligible} excluded` : 'Everyone on the list'} />
+        <Stat label="Have voted" value={voted.toLocaleString('en-US')} sub={eligible > 0 ? `${((voted / eligible) * 100).toFixed(1)}% turnout` : undefined} />
+        {election.rules.requireOtp && (
+          <Stat label="Can’t receive a code" value={unreachable.toLocaleString('en-US')} tone={unreachable > 0 ? 'stop' : undefined} sub={unreachable > 0 ? 'Missing a phone or email' : 'Everyone can be reached'} />
+        )}
+      </Stats>
+
+      {error && <Notice tone="stop">{error}</Notice>}
+      {mayManage && !election.edits_allowed && <Notice tone="soon">{election.effective_status === 'open' || election.effective_status === 'paused' ? 'Voting has started, so this list is fixed.' : lockReason(election)}</Notice>}
+      {!seesNames && roll.length > 0 && <Notice>Your role can see who has voted, but names and contact details are hidden.</Notice>}
+
+      <Sheet flush title="Voter list" description="This shows who has voted. How anyone voted is not stored anywhere." actions={actions}>
+        <DataTable
+          columns={columns}
+          rows={roll}
+          rowKey={(voter) => voter.id}
+          rowLabel={(voter) => voter.voter_id}
+          caption={`Voters for ${election.title}`}
+          searchPlaceholder={seesNames ? `Search ${idLabel} or name` : `Search ${idLabel}`}
+          searchKeys={['voter_id', 'full_name', 'external_ref']}
+          emptyTitle="Nobody on the list yet"
+          emptyBody={<p>Nobody can vote until they are on this list. Import a list, or add people one at a time.</p>}
+          selectable={canManage}
+          selected={selected}
+          onSelectedChange={setSelected}
+          selectionActions={
+            <>
+              <Button onClick={() => void setEligibility(true)}>Allow to vote</Button>
+              <Button onClick={() => void setEligibility(false)}>Exclude</Button>
+              <Button variant="danger" onClick={() => void removeSelected()}>Remove</Button>
+            </>
+          }
+          filters={[
+            {
+              key: 'eligibility',
+              label: 'May vote',
+              match: (row, value) => (value === 'yes') === (row.is_eligible === 1),
+              options: [{ value: 'yes', label: 'May vote' }, { value: 'no', label: 'Excluded' }],
+            },
+            {
+              key: 'voted',
+              label: 'Voted',
+              match: (row, value) => (value === 'yes') === (row.has_voted === 1),
+              options: [{ value: 'yes', label: 'Has voted' }, { value: 'no', label: 'Not yet' }],
+            },
+            {
+              key: 'codes',
+              label: 'Contact',
+              match: (row, value) => (value === 'complete') === (row.can_verify_by_phone && row.can_verify_by_email),
+              options: [{ value: 'complete', label: 'Phone and email' }, { value: 'missing', label: 'Missing one' }],
+            },
+          ]}
+        />
+      </Sheet>
+
+      {open === 'add' && (
+        <AddVoter
+          election={election}
+          onClose={() => setOpen(null)}
+          onAdded={(name) => {
+            setOpen(null)
+            toast.success(`${name} added`)
+            onChanged()
+          }}
+        />
+      )}
+      {open === 'import' && (
+        <RollImport
+          election={election}
+          onCancel={() => setOpen(null)}
+          onImported={(added, skipped) => {
+            setOpen(null)
+            toast.success(`${plural(added, 'voter')} added`, skipped.length ? `${skipped.length} already on the list` : undefined)
+            onChanged()
+          }}
+        />
+      )}
+    </div>
+  )
+}
+
+function channels(voter: RedactedRollVoter): string {
+  if (voter.can_verify_by_phone && voter.can_verify_by_email) return 'Phone and email'
+  if (voter.can_verify_by_phone) return 'Phone'
+  return voter.can_verify_by_email ? 'Email' : ''
+}
+
+/** Whether this voter can get every code the election's rules ask for. */
+function canReach(voter: RedactedRollVoter, { rules }: ElectionSummary): boolean {
+  if (!rules.requireOtp) return true
+  return (!rules.requirePhone || voter.can_verify_by_phone) && (!rules.requireEmail || voter.can_verify_by_email)
+}
+
+/** One late enrolment or correction. Sends the same command as an import, with one row. */
+function AddVoter({ election, onClose, onAdded }: { election: ElectionSummary; onClose: () => void; onAdded: (name: string) => void }) {
+  const { run } = useElevation()
+  const [form, setForm] = useState({ voter_id: '', full_name: '', phone: '', email: '', external_ref: '' })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
-  const [selected, setSelected] = useState<number[]>([])
+  const text = (key: keyof typeof form) => ({
+    value: form[key],
+    onChange: (event: { target: { value: string } }) => setForm({ ...form, [key]: event.target.value }),
+  })
 
-  const canEdit = election.edits_allowed
-  const voted = roll.filter((voter) => voter.has_voted === 1).length
-
-  const importBulk = async () => {
-    setBusy(true)
-    setError(null)
-    try {
-      const voters = parseCsv(bulk)
-      const result = await electionApi.addVoters(election.id, voters)
-      if (!result.ok) {
-        setError(result.error)
-      } else {
-        setNotice(
-          `Added ${result.value.added} voter${result.value.added === 1 ? '' : 's'}.` +
-            (result.value.skipped.length ? ` Skipped existing: ${result.value.skipped.join(', ')}.` : ''),
-        )
-        setBulk('')
-        setImporting(false)
-        await onChanged()
-      }
-    } catch (parseError) {
-      setError((parseError as Error).message)
-    }
-    setBusy(false)
-  }
-
-  const addSingle = async (event: React.FormEvent) => {
+  const submit = async (event: React.FormEvent) => {
     event.preventDefault()
-    if (!single.voter_id || !single.full_name) return
     setBusy(true)
     setError(null)
-    const result = await electionApi.addVoters(election.id, [single as RollVoterInput])
+    const voter = {
+      voter_id: form.voter_id.trim().toUpperCase(),
+      full_name: form.full_name.trim(),
+      phone: form.phone.trim(),
+      email: form.email.trim(),
+      external_ref: form.external_ref.trim(),
+    }
+    const outcome = await run({ permission: 'voter.import' }, () => electionApi.addVoters(election.id, [voter]))
     setBusy(false)
-    if (!result.ok) {
-      setError(result.error)
+    if (outcome.status === 'failed') setError(outcome.error)
+    if (outcome.status !== 'done') return
+    if (outcome.value.added === 0) {
+      setError(`${voter.voter_id} is already on this list.`)
       return
     }
-    setNotice('Voter added.')
-    setSingle({})
-    await onChanged()
-  }
-
-  const toggleEligibility = async (voters: number[], eligible: boolean) => {
-    setBusy(true)
-    setError(null)
-    const result = await electionApi.setVoterEligibility(election.id, voters, eligible)
-    setBusy(false)
-    if (!result.ok) {
-      setError(result.error)
-      return
-    }
-    setSelected([])
-    await onChanged()
+    onAdded(voter.full_name)
   }
 
   return (
-    <div className="panel">
-      <div className="panel-head">
-        <div>
-          <h3>Voter roll</h3>
-          <p>
-            {election.eligible_count} eligible &middot; {roll.length} total &middot; {voted} have voted
-          </p>
-        </div>
-        {canEdit && (
-          <div className="row-actions">
-            <button type="button" className="btn-outline" onClick={() => setImporting(true)}>
-              Bulk import
-            </button>
-          </div>
-        )}
-      </div>
-
-      {error && <Alert tone="error">{error}</Alert>}
-      {notice && <Alert tone="success">{notice}</Alert>}
-      {!canEdit && (
-        <Alert tone="warn">
-          The roll is frozen because this election is {election.effective_status.replace('_', ' ')}. Editing the roll is
-          only possible before voting opens.
-        </Alert>
-      )}
-
-      {canEdit && (
-        <form className="inline-form" onSubmit={addSingle}>
-          <Field label={election.eligibility.identifierLabel || 'Voter ID'} htmlFor="r-id">
-            <input id="r-id" value={single.voter_id ?? ''} onChange={(event) => setSingle({ ...single, voter_id: event.target.value.toUpperCase() })} required />
-          </Field>
-          <Field label="Full name" htmlFor="r-name">
-            <input id="r-name" value={single.full_name ?? ''} onChange={(event) => setSingle({ ...single, full_name: event.target.value })} required />
-          </Field>
-          <Field label="Phone" htmlFor="r-phone">
-            <input id="r-phone" value={single.phone ?? ''} onChange={(event) => setSingle({ ...single, phone: event.target.value })} />
-          </Field>
-          <Field label="Email" htmlFor="r-email">
-            <input id="r-email" value={single.email ?? ''} onChange={(event) => setSingle({ ...single, email: event.target.value })} />
-          </Field>
-          {/*
-            No passcode fields. Verification codes are generated by the server for
-            each attempt and never stored, so there is nothing for an operator to
-            enter here — and nothing on this form that could be a stored secret.
-          */}
-          <Field label={election.eligibility.groupLabel || 'Group'} htmlFor="r-group">
-            <input id="r-group" value={single.external_ref ?? ''} onChange={(event) => setSingle({ ...single, external_ref: event.target.value })} />
-          </Field>
-          <button type="submit" className="btn-primary" disabled={busy}>
-            Add voter
-          </button>
-        </form>
-      )}
-
-      {roll.length === 0 ? (
-        <EmptyState title="The roll is empty">
-          <p>Add voters before publishing, otherwise nobody will be able to authenticate.</p>
-        </EmptyState>
-      ) : (
+    <Dialog
+      title="Add a voter"
+      description={election.title}
+      onClose={onClose}
+      footer={
         <>
-          {canEdit && selected.length > 0 && (
-            <div className="bulk-bar">
-              <span>{selected.length} selected</span>
-              <button type="button" className="link-button" disabled={busy} onClick={() => void toggleEligibility(selected, true)}>
-                Mark eligible
-              </button>
-              <button type="button" className="link-button" disabled={busy} onClick={() => void toggleEligibility(selected, false)}>
-                Mark ineligible
-              </button>
-              <button type="button" className="link-button" onClick={() => setSelected([])}>
-                Clear
-              </button>
-            </div>
-          )}
-          <table className="data-table">
-            <thead>
-              <tr>
-                {canEdit && <th className="col-check" />}
-                <th>{election.eligibility.identifierLabel || 'Voter ID'}</th>
-                <th>Name</th>
-                <th>{election.eligibility.groupLabel || 'Group'}</th>
-                <th>Contact</th>
-                <th>Eligible</th>
-                <th>Voted</th>
-              </tr>
-            </thead>
-            <tbody>
-              {roll.map((voter) => (
-                <tr key={voter.id}>
-                  {canEdit && (
-                    <td className="col-check">
-                      <input
-                        type="checkbox"
-                        checked={selected.includes(voter.id)}
-                        onChange={(event) =>
-                          setSelected((current) =>
-                            event.target.checked ? [...current, voter.id] : current.filter((id) => id !== voter.id),
-                          )
-                        }
-                        aria-label={`Select ${voter.voter_id}`}
-                      />
-                    </td>
-                  )}
-                  <td className="data">{voter.voter_id}</td>
-                  <td>
-                    {voter.full_name || (
-                      <span className="cell-secondary" title="Requires the voter.view_pii permission">
-                        withheld
-                      </span>
-                    )}
-                  </td>
-                  <td>{voter.external_ref || '—'}</td>
-                  <td className="cell-secondary">
-                    {/*
-                      The server decides what this role may see and withholds the
-                      rest, so an empty field means "not released", not "not on
-                      file". Saying so avoids an operator concluding a voter has no
-                      contact details when they are simply hidden from them.
-                    */}
-                    {voter.phone || voter.email ? (
-                      <>
-                        {voter.phone || '—'}
-                        <br />
-                        {voter.email || '—'}
-                      </>
-                    ) : (
-                      <span title="Withheld: requires the voter.view_pii permission">on file · withheld</span>
-                    )}
-                  </td>
-                  <td>
-                    <span className={`pill pill-${voter.is_eligible ? 'approved' : 'withdrawn'}`}>
-                      {voter.is_eligible ? 'Eligible' : 'Excluded'}
-                    </span>
-                  </td>
-                  <td>
-                    <span className={`pill pill-${voter.has_voted ? 'approved' : 'draft'}`}>
-                      {voter.has_voted ? 'Voted' : 'Not yet'}
-                    </span>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <DialogClose>Cancel</DialogClose>
+          <Button type="submit" form="voter-form" variant="primary" loading={busy}>{busy ? 'Adding…' : 'Add voter'}</Button>
         </>
-      )}
-
-      {importing && (
-        <Modal
-          title="Bulk import voters"
-          onClose={() => setImporting(false)}
-          wide
-          footer={
-            <>
-              <button type="button" className="btn-cancel" onClick={() => setImporting(false)}>
-                Cancel
-              </button>
-              <button type="button" className="btn-confirm" disabled={busy} onClick={() => void importBulk()}>
-                {busy ? 'Importing…' : 'Import'}
-              </button>
-            </>
-          }
-        >
-          {error && <Alert tone="error">{error}</Alert>}
-          <p className="modal-desc">
-            One voter per line, comma separated. A header row is optional. Passcodes are only needed when this election
-            requires one-time code verification.
-          </p>
-          <pre className="code-block">{TEMPLATE}</pre>
-          <Field label="CSV" htmlFor="r-csv">
-            <textarea id="r-csv" rows={10} value={bulk} onChange={(event) => setBulk(event.target.value)} className="data" />
+      }
+    >
+      <form id="voter-form" className="form" onSubmit={submit}>
+        {error && <Notice tone="stop">{error}</Notice>}
+        <Field label={election.eligibility.identifierLabel || 'Voter ID'}>
+          <TextInput {...text('voter_id')} required maxLength={80} autoFocus autoCapitalize="characters" spellCheck={false} />
+        </Field>
+        <Field label="Full name">
+          <TextInput {...text('full_name')} required maxLength={160} />
+        </Field>
+        <FieldRow>
+          <Field label="Phone" optional={!election.rules.requirePhone}>
+            <TextInput {...text('phone')} type="tel" maxLength={40} />
           </Field>
-        </Modal>
-      )}
-    </div>
+          <Field label="Email" optional={!election.rules.requireEmail}>
+            <TextInput {...text('email')} type="email" maxLength={200} />
+          </Field>
+        </FieldRow>
+        {election.rules.requireOtp && <p className="field-hint">One-time codes go to these. Without them this person can&rsquo;t vote.</p>}
+        <Field label={election.eligibility.groupLabel || 'Group'} optional>
+          <TextInput {...text('external_ref')} maxLength={120} />
+        </Field>
+      </form>
+    </Dialog>
   )
 }

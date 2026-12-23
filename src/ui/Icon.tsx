@@ -11,6 +11,26 @@ import type { CSSProperties } from 'react'
 
 export type IconName =
   | 'activity'
+  | 'calendar'
+  | 'chevron-up'
+  | 'chevron-left'
+  | 'chevrons'
+  | 'copy'
+  | 'edit'
+  | 'eye'
+  | 'eye-off'
+  | 'filter'
+  | 'grip'
+  | 'info'
+  | 'menu'
+  | 'minus'
+  | 'pause'
+  | 'play'
+  | 'sort-asc'
+  | 'sort-desc'
+  | 'stamp'
+  | 'trash'
+  | 'undo'
   | 'alert'
   | 'archive'
   | 'arrow-left'
@@ -52,6 +72,26 @@ export type IconName =
   | 'warning'
 
 const PATHS: Record<IconName, string> = {
+  'calendar': 'M5 5h14a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1ZM4 10h16M8 3v4M16 3v4',
+  'chevron-up': 'm18 15-6-6-6 6',
+  'chevron-left': 'm15 18-6-6 6-6',
+  'chevrons': 'm8 9 4-4 4 4M16 15l-4 4-4-4',
+  'copy': 'M9 9h11v11H9zM5 15H4V4h11v1',
+  'edit': 'M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z',
+  'eye': 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12ZM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z',
+  'eye-off': 'M3 3l18 18M10.6 5.1A10 10 0 0 1 12 5c6.500 0 10 7 10 7a17 17 0 0 1-3.300 4.200M6.500 6.600A16.600 16.600 0 0 0 2 12s3.500 7 10 7a9.700 9.700 0 0 0 4.400-1M9.900 9.900a3 3 0 0 0 4.200 4.200',
+  'filter': 'M4 6h16M7 12h10M10 18h4',
+  'grip': 'M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01',
+  'info': 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20ZM12 11v5M12 8h.01',
+  'menu': 'M4 7h16M4 12h16M4 17h16',
+  'minus': 'M5 12h14',
+  'pause': 'M8 5v14M16 5v14',
+  'play': 'M7 4.500v15l12-7.500Z',
+  'sort-asc': 'M12 19V5M6 11l6-6 6 6',
+  'sort-desc': 'M12 5v14M18 13l-6 6-6-6',
+  'stamp': 'M5 21h14M6 17h12v-2a2 2 0 0 0-2-2h-2.500c0-3 1.500-4 1.500-6.500a3 3 0 0 0-6 0C9 9 10.500 10 10.500 13H8a2 2 0 0 0-2 2Z',
+  'trash': 'M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3',
+  'undo': 'M9 14 4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3',
   activity: 'M22 12h-4l-3 9L9 3l-3 9H2',
   alert: 'M12 9v4m0 4h.01M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z',
   archive: 'M21 8v13H3V8M1 3h22v5H1zM10 12h4',
@@ -97,7 +137,7 @@ const PATHS: Record<IconName, string> = {
 export function Icon({
   name,
   className,
-  size,
+  size = 18,
   strokeWidth = 1.75,
   style,
 }: {
