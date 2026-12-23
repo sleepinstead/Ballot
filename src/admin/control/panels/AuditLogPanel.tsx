@@ -64,7 +64,7 @@ export function AuditLogPanel({ elections }: { elections: ElectionSummary[] }) {
     {
       key: 'actor_label',
       header: 'Who',
-      width: '180px',
+      width: '150px',
       render: (event) => (
         <span className="cell-lines">
           <strong>{actorName(event)}</strong>
@@ -82,7 +82,7 @@ export function AuditLogPanel({ elections }: { elections: ElectionSummary[] }) {
         </button>
       ),
     },
-    { key: 'election_id', header: 'Election', secondary: true, width: '22%', render: (event) => electionCell(event.election_id) },
+    { key: 'election_id', header: 'Election', secondary: true, width: '20%', render: (event) => electionCell(event.election_id) },
     { key: 'result', header: 'Outcome', width: '110px', render: (event) => (event.result === 'success' ? <span className="muted">Succeeded</span> : <ResultBadge result={event.result} />) },
   ]
 

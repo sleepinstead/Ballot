@@ -69,13 +69,11 @@ export function current(): Theme {
 }
 
 /**
- * Read the stored choice and put it on the document before the first paint.
+ * Read the stored choice and put it on the document.
  *
- * Called from the inline script in `index.html` as well as from the app, so the
- * module is the single definition of the key and both callers agree. The inline copy
- * duplicates three lines deliberately: a module import here would be a network
- * round trip, and a flash of the wrong theme on every load is worse than three lines
- * of duplication.
+ * `public/theme.js` does the same thing earlier, before the first paint, and repeats
+ * the storage key to do it: importing this module there would run too late, and a
+ * flash of the wrong theme on every load is worse than a few duplicated lines.
  */
 export function boot(): void {
   apply(stored())

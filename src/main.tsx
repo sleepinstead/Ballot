@@ -6,14 +6,13 @@ import { boot } from './lib/theme'
 import './index.css'
 
 /*
- * The stored theme, applied from the app as well as from the inline script.
+ * The stored theme, applied from the app as well as from `public/theme.js`.
  *
- * The inline script in index.html is what actually prevents the flash, because it
- * runs before the document has painted. This call is the belt to its braces: it is
+ * That blocking script is what actually prevents the flash, because it runs
+ * before the document has painted. This call is the belt to its braces: it is
  * what puts the theme back if that script was blocked, if the markup was cached
  * without it, or if a test renders `<App />` into a document that never went through
- * index.html at all. Both call the same `boot()`, so there is one definition of the
- * storage key rather than two that can drift.
+ * index.html at all. The storage key is written in both places; change them together.
  */
 boot()
 

@@ -9,12 +9,11 @@
  * at; they just have a page they did not ask for.
  *
  * The one thing this file cannot cover is the flash. That the theme is correct on the
- * first painted frame is a property of an inline script in `index.html` running before
+ * first painted frame is a property of the blocking script `public/theme.js` running before
  * React, and asserting it from here would assert the wrong thing — the app applies
  * the theme from `boot()` in `main.tsx`, which by construction runs after the first
  * paint. The no-flash behaviour is verified in a browser, by sampling `body`'s
- * background on frame 0 of a cold load, and that is recorded in `index.html` where the
- * script lives.
+ * background on frame 0 of a cold load, and that is recorded in `public/theme.js`.
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'

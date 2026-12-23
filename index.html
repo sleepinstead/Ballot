@@ -16,13 +16,13 @@
       An `@import` cannot start until the file containing it has been downloaded and
       parsed, and the font files cannot start until that has returned and been parsed
       in turn — so the sequence was HTML, app CSS, Google CSS, font files, four
-      round trips in series before the serif could be considered. As a `<link>` the
+      round trips in series before the real face could be considered. As a `<link>` the
       request is discovered from this document and runs alongside the app CSS, which
       removes one round trip from the window in which the fallback is on screen.
 
       `display=swap` stays. `optional` would remove the swap entirely, but a reader on a
       cold, slow first visit would then spend the whole visit looking at the fallback,
-      and the serif is this product's most recognisable face. Swapping is the lesser
+      and the wide face is this product's most recognisable feature. Swapping is the lesser
       problem now that the fallback occupies the same width.
     -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -32,33 +32,12 @@
       href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&display=swap"
     />
     <title>Ballot.</title>
-    <script>
-      /*
-        The theme, before the first paint.
-
-        This has to run here rather than in the app. React mounts after the document
-        has already been parsed, and a theme applied at mount is a theme applied
-        after the browser has decided what colour the page is — so a reader who chose
-        light sees a dark page, then a light one, on every load. That flash is worse
-        than no theme switcher at all, and it cannot be fixed from inside the bundle
-        because the bundle is not running yet.
-
-        Three lines that duplicate `src/lib/theme.ts`, deliberately. They cannot
-        import it: a module here is a network request, and the request would defeat
-        the entire purpose. If the storage key ever changes, these three lines are
-        the second thing to update, which is why the key is versioned.
-      */
-      (function () {
-        try {
-          var t = localStorage.getItem('ballot.theme.v1')
-          if (t === 'dark' || t === 'light') {
-            document.documentElement.setAttribute('data-theme', t)
-          }
-        } catch (e) {
-          /* Storage disabled: fall through to the system's preference. */
-        }
-      })()
-    </script>
+    <!--
+      The theme, before the first paint. A plain blocking file, not an inline script:
+      the production policy above allows scripts from this origin only, so an inline
+      one is refused there and every load flashes the wrong theme first.
+    -->
+    <script src="/theme.js"></script>
   </head>
   <body>
     <div id="root"></div>

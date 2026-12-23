@@ -184,6 +184,8 @@ function ControlCentre({
     if (lastPlace.current === place) return
     lastPlace.current = place
     window.scrollTo(0, 0)
+    // The command menu, or a button on the page that just left, takes the focus with it.
+    if (document.activeElement === document.body) document.getElementById('console-main')?.focus({ preventScroll: true })
   }, [place])
 
   useEffect(() => {

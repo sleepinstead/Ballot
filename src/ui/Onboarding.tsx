@@ -159,7 +159,7 @@ export const VOTER_STEPS: OnboardingStep[] = [
 ]
 
 export const ADMIN_STEPS: OnboardingStep[] = [
-  { title: 'Everything is down the side', body: 'Elections, people and results come first. Audit, security and backups sit below them. Each election keeps its own paper colour on every screen.' },
+  { title: 'Everything is in the menu', body: 'Elections, people and results come first. Audit, security and backups sit below them. Each election keeps its own paper colour on every screen.' },
   { title: 'Jump anywhere', body: 'Press Ctrl or ⌘ + K to search sections and elections from any screen.' },
   { title: 'Every action is recorded', body: 'Sensitive changes ask you to confirm and are written to the audit log with who did them.' },
 ]
